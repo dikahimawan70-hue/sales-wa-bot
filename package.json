@@ -1,0 +1,18 @@
+{
+  "name": "sales-wa-bot",
+  "version": "1.0.0",
+  "description": "WhatsApp sales deposit monitoring bot",
+  "type": "module",
+  "scripts": {
+    "start": "node --env-file=.env src/index.js",
+    "dev": "node --watch --env-file=.env src/index.js",
+    "test": "node --test src/commands.test.js src/errors.test.js src/api.test.js src/reminder-config.test.js src/gas.test.js"
+  },
+  "dependencies": {
+    "@hapi/boom": "^10.0.1",
+    "@whiskeysockets/baileys": "7.0.0-rc14",
+    "dotenv": "^16.4.7",
+    "pino": "^9.6.0",
+    "qrcode-terminal": "^0.12.0"
+  }
+}

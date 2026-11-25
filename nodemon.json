@@ -1,0 +1,11 @@
+{
+  "watch": ["src"],
+  "ext": "js,mjs,json",
+  "ignore": [
+    "auth/**",
+    "logs/**",
+    "node_modules/**",
+    ".env"
+  ],
+  "delay": "1000"
+}
