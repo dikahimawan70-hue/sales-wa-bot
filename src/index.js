@@ -1,5 +1,8 @@
 import "dotenv/config";
-import makeWASocket, { DisconnectReason, useMultiFileAuthState } from "@whiskeysockets/baileys";
+import { execFile } from "node:child_process";
+import { createRequire } from "node:module";
+import { promisify } from "node:util";
+import makeWASocket, { DEFAULT_CONNECTION_CONFIG, DisconnectReason, fetchLatestWaWebVersion, generateMessageID, useMultiFileAuthState } from "@whiskeysockets/baileys";
 import { Boom } from "@hapi/boom";
 import pino from "pino";
 import qrcode from "qrcode-terminal";
@@ -9,12 +12,33 @@ import { formatRupiah, isKnownCommand, parseAmount, parseDateInput, splitTrailin
 import { helpFor } from "./help.js";
 import { formatCommandError } from "./errors.js";
 import { reminderDefaults, reminderPreviewTimes, validateReminderConfig } from "./reminder-config.js";
+import { buildHealthCheck } from "./health.js";
 
 const allowedGroupId = process.env.BOT_GROUP_ID;
+const require = createRequire(import.meta.url);
+const execFileAsync = promisify(execFile);
+const pm2Config = (() => { try { return require("../ecosystem.config.cjs"); } catch { return null; } })();
+const pm2App = pm2Config?.apps?.find((app) => app.name === "sales-wa-bot");
+const memoryLimit = String(pm2App?.max_memory_restart || "").match(/^(\d+)([KMG]?)$/i);
+const memoryLimitBytes = memoryLimit
+  ? Number(memoryLimit[1]) * ({ K: 1024, M: 1024 ** 2, G: 1024 ** 3 }[memoryLimit[2].toUpperCase()] || 1)
+  : null;
+let whatsappConnected = false;
+let schedulerRunning = false;
+let messagesProcessed = 0;
+let runtimeErrors = 0;
+let lastActivityAt = null;
+
+function logError(...args) {
+  runtimeErrors++;
+  console.error(...args);
+}
 const processedMessages = new Set();
 const completedSlots = new Set();
 let reconnectAttempts = 0;
 let reconnectTimer;
+let activeSocket;
+let connectionStarting = false;
 let reportRetryAfter = 0;
 let reportFailureCount = 0;
 let scheduledRunInProgress = false;
@@ -22,6 +46,10 @@ const defaultReminderConfig = reminderDefaults();
 let activeReminderConfig = { ...defaultReminderConfig, source: "ENV" };
 let reminderConfigRefreshErrorAt = 0;
 let reminderConfigLastRefreshAt = 0;
+let weeklyRankingConfig = { enabled: true, weekday: 6, time: "20:00" };
+let weeklyRankingConfigLastRefreshAt = 0;
+let weeklyRankingCheckedDate = "";
+let periodRankingCheckedDate = "";
 
 function normalizePhone(jid) {
   if (!jid) return null;
@@ -112,6 +140,100 @@ function reminderPreviewText(config) {
     (times.length > shown.length ? "\nTotal " + times.length + " jadwal." : "");
 }
 
+async function refreshWeeklyRankingConfig() {
+  if (weeklyRankingConfigLastRefreshAt && Date.now() - weeklyRankingConfigLastRefreshAt < 5 * 60_000) return weeklyRankingConfig;
+  const result = await callApi("getWeeklyRankingConfig");
+  weeklyRankingConfig = result.config;
+  weeklyRankingConfigLastRefreshAt = Date.now();
+  return weeklyRankingConfig;
+}
+
+function weeklyRankingText(report) {
+  const dates = (value) => new Intl.DateTimeFormat("id-ID", {
+    timeZone: "Asia/Jakarta", day: "2-digit", month: "short", year: "numeric"
+  }).format(new Date(value + "T00:00:00+07:00"));
+  const medals = ["🥇", "🥈", "🥉"];
+  const rows = report.ranking.map((item, index) =>
+    medals[index] + " " + (index + 1) + ". " + item.name +
+    "\n💰 Total Setoran: " + formatRupiah(item.total) +
+    "\n📊 Pencapaian: " + item.achievement + "%" +
+    "\n✅ Target Harian Tercapai: " + item.achieved_days + " hari"
+  );
+  return "🏆 RANKING SALES MINGGUAN\n━━━━━━━━━━━━━━━━━━\n📅 Periode: " +
+    dates(report.start_date) + " – " + dates(report.end_date) + "\n\n" +
+    rows.join("\n\n") + "\n\n━━━━━━━━━━━━━━━━━━\n📊 TOTAL PENCAPAIAN TIM" +
+    "\n💰 Total Setoran: " + formatRupiah(report.team_total) +
+    "\n🎯 Target Tim: " + formatRupiah(report.team_target) +
+    "\n📈 Achievement: " + report.team_achievement + "%";
+}
+
+async function sendWeeklyRanking(sock, scheduledDate) {
+  const claimed = await callApi("claimWeeklyRanking", {
+    date: scheduledDate, outbound_message_id: generateMessageID()
+  });
+  if (!claimed.report) return claimed.complete === true;
+  try {
+    await sock.sendMessage(allowedGroupId, { text: weeklyRankingText(claimed.report) }, {
+      messageId: claimed.report.outbound_message_id
+    });
+    await callApi("finishRanking", {
+      report_key: claimed.report.report_key, success: true,
+      whatsapp_message_id: claimed.report.outbound_message_id
+    });
+    return true;
+  } catch (error) {
+    try { await callApi("finishRanking", {
+      report_key: claimed.report.report_key, success: false,
+      whatsapp_message_id: claimed.report.outbound_message_id
+    }); } catch {}
+    throw error;
+  }
+}
+
+async function sendPeriodEndRanking(sock) {
+  const claimed = await callApi("claimNextPeriodRanking", { outbound_message_id: generateMessageID() });
+  const report = claimed.report;
+  if (!report) return claimed.complete === true;
+  const dates = (value) => new Intl.DateTimeFormat("id-ID", {
+    timeZone: "Asia/Jakarta", day: "2-digit", month: "short", year: "numeric"
+  }).format(new Date(value + "T00:00:00+07:00"));
+  const medals = ["🥇 JUARA 1", "🥈 JUARA 2", "🥉 JUARA 3"];
+  const entries = report.ranking.map((item, index) => index === 0
+    ? medals[index] + " – " + item.name +
+      "\n💰 Total Setoran: " + formatRupiah(item.total) +
+      "\n🎯 Target Periode: " + formatRupiah(item.target) +
+      "\n📊 Achievement: " + item.achievement + "%" +
+      "\n✅ Hari Tercapai: " + item.achieved_days +
+      "\n❌ Hari Tidak Tercapai: " + item.missed_days
+    : medals[index] + " – " + item.name +
+      "\n💰 Total Setoran: " + formatRupiah(item.total) +
+      "\n📊 Achievement: " + item.achievement + "%"
+  );
+  const message = "🏆 RANKING AKHIR PERIODE\n━━━━━━━━━━━━━━━━━━" +
+    "\n📅 Periode: " + dates(report.start_date) + " – " + dates(report.end_date) +
+    "\n📆 Hari Efektif: " + report.effective_days +
+    "\n🎯 Target Harian: " + formatRupiah(report.daily_target) +
+    "\n\n" + entries.join("\n\n") +
+    "\n\n━━━━━━━━━━━━━━━━━━\n📊 REKAP TIM" +
+    "\n👥 Sales Aktif: " + report.active_sales +
+    "\n🎯 Target Tim: " + formatRupiah(report.team_target) +
+    "\n💰 Total Setoran: " + formatRupiah(report.team_total) +
+    "\n📈 Achievement Tim: " + report.team_achievement + "%" +
+    "\n⚠️ Kekurangan Target: " + formatRupiah(report.team_shortfall);
+  try {
+    await sock.sendMessage(allowedGroupId, { text: message }, { messageId: report.outbound_message_id });
+    await callApi("finishRanking", {
+      report_key: report.report_key, success: true, whatsapp_message_id: report.outbound_message_id
+    });
+    return true;
+  } catch (error) {
+    try { await callApi("finishRanking", {
+      report_key: report.report_key, success: false, whatsapp_message_id: report.outbound_message_id
+    }); } catch {}
+    throw error;
+  }
+}
+
 function reminderConfigRefreshError(error) {
   const message = String(error?.message || "");
   if (/Pengaturan reminder tidak valid|REMINDER_ENABLED harus/i.test(message)) {
@@ -128,6 +250,155 @@ function findSalesByName(sales, name) {
   return matches.length === 1 ? matches[0] : null;
 }
 
+function isAmbiguousApiError(error) {
+  return ["API_TIMEOUT", "API_NETWORK", "API_INVALID_RESPONSE", "API_SERVER"].includes(error?.code);
+}
+
+async function pollTransactionStatus(transaction) {
+  let latest = null;
+  for (const delay of [1500, 3000, 5000]) {
+    await new Promise((resolve) => setTimeout(resolve, delay));
+    try {
+      latest = await callApi("getTransactionStatus", {
+        actor_phone: transaction.actor_phone, message_id: transaction.message_id
+      });
+      if (latest.status === "SAVED" || latest.status === "CONFLICT") return latest;
+    } catch (error) {
+      console.warn("Pemeriksaan ulang transaksi gagal:", error.message);
+    }
+  }
+  return latest || { status: "UNKNOWN" };
+}
+
+async function sendClaimedTransactionConfirmation(sock, saved) {
+  try {
+    await sock.sendMessage(allowedGroupId, {
+      text: "✅ Setoran " + saved.sales_name + " tersimpan: " + formatRupiah(saved.amount)
+    }, { messageId: saved.outbound_message_id });
+  } catch (error) {
+    try {
+      await callApi("finishTransactionConfirmation", {
+        message_id: saved.message_id, outbound_message_id: saved.outbound_message_id, success: false
+      });
+    } catch {}
+    logError("Konfirmasi setoran gagal dikirim:", error.message);
+    return false;
+  }
+  try {
+    await callApi("finishTransactionConfirmation", {
+      message_id: saved.message_id, outbound_message_id: saved.outbound_message_id,
+      success: true, whatsapp_message_id: saved.outbound_message_id
+    });
+  } catch (error) {
+    logError("Status konfirmasi setoran belum tercatat:", error.message);
+  }
+  console.info("Rekonsiliasi setoran:", JSON.stringify({ outcome: "CONFIRMED", message_id: saved.message_id }));
+  return true;
+}
+
+async function confirmSavedTransaction(sock, transaction) {
+  try {
+    const claim = await callApi("claimTransactionConfirmation", {
+      actor_phone: transaction.actor_phone,
+      message_id: transaction.message_id,
+      outbound_message_id: generateMessageID()
+    });
+    return claim.transaction ? sendClaimedTransactionConfirmation(sock, claim.transaction) : false;
+  } catch (error) {
+    logError("Klaim konfirmasi setoran gagal:", error.message);
+    return false;
+  }
+}
+
+async function sendUncertainTransactionNotice(sock, transaction, reply) {
+  const result = await callApi("markTransactionUncertain", transaction);
+  if (result.status === "SAVED") {
+    await confirmSavedTransaction(sock, transaction);
+    return;
+  }
+  if (result.status !== "UNCERTAIN") {
+    console.info("Rekonsiliasi setoran:", JSON.stringify({ outcome: result.status || "UNKNOWN", message_id: transaction.message_id }));
+    await reply("⚠️ Status setoran belum dapat dipastikan. Jangan kirim ulang dulu; cek setoran terlebih dahulu atau hubungi supervisor.");
+    return;
+  }
+  const notice = await callApi("claimTransactionUncertainNotice", transaction);
+  if (notice.claimed) {
+    console.info("Rekonsiliasi setoran:", JSON.stringify({ outcome: "UNCERTAIN", message_id: transaction.message_id }));
+    await reply("⚠️ Status setoran belum dapat dipastikan. Jangan kirim ulang dulu; cek setoran terlebih dahulu atau hubungi supervisor.");
+  }
+}
+
+async function submitDepositTransaction(sock, transaction, reply) {
+  let registration;
+  try {
+    registration = await callApi("registerTransaction", transaction);
+  } catch (error) {
+    if (!isAmbiguousApiError(error)) throw error;
+    const status = await pollTransactionStatus(transaction);
+    if (status.status === "NOT_FOUND") {
+      await sendUncertainTransactionNotice(sock, transaction, reply);
+      return;
+    }
+    registration = { status: status.status };
+  }
+
+  if (registration.status === "REJECTED") throw new Error("Transaksi setoran ini sudah ditolak.");
+  if (registration.status === "UNCERTAIN") {
+    const status = await pollTransactionStatus(transaction);
+    if (status.status !== "SAVED") {
+      await sendUncertainTransactionNotice(sock, transaction, reply);
+      return;
+    }
+  } else if (registration.status !== "SAVED") {
+    try {
+      await callApi("saveDeposit", transaction);
+    } catch (error) {
+      const status = await pollTransactionStatus(transaction);
+      if (status.status !== "SAVED") {
+        if (isAmbiguousApiError(error)) {
+          await sendUncertainTransactionNotice(sock, transaction, reply);
+          return;
+        }
+        try { await callApi("markTransactionRejected", transaction); } catch {}
+        throw error;
+      }
+    }
+  }
+
+  const sent = await confirmSavedTransaction(sock, transaction);
+  if (!sent) {
+    console.info("Rekonsiliasi setoran:", JSON.stringify({ outcome: "CONFIRMATION_QUEUED", message_id: transaction.message_id }));
+  }
+}
+
+async function recoverPendingTransaction(sock) {
+  const result = await callApi("claimNextPendingTransaction");
+  const transaction = result.transaction;
+  if (!transaction) return;
+  if (transaction.status === "SAVED") {
+    await confirmSavedTransaction(sock, transaction);
+    return;
+  }
+  const status = await pollTransactionStatus(transaction);
+  if (status.status === "SAVED") {
+    await confirmSavedTransaction(sock, transaction);
+  } else if (transaction.reconcile_attempts >= 3) {
+    await sendUncertainTransactionNotice(sock, transaction, (body) => sock.sendMessage(allowedGroupId, { text: body }));
+  }
+}
+
+async function getPm2RestartCount() {
+  if (!process.env.pm_id) return null;
+  try {
+    const { stdout } = await execFileAsync("pm2", ["jlist"], { timeout: 1500, maxBuffer: 1024 * 1024 });
+    const apps = JSON.parse(stdout);
+    const current = apps.find((app) => String(app.pm2_env?.pm_id) === String(process.env.pm_id));
+    return Number.isInteger(current?.pm2_env?.restart_time) ? current.pm2_env.restart_time : null;
+  } catch {
+    return null;
+  }
+}
+
 async function handleCommand({ sock, message, text, user, senderPhone }) {
   const reply = (body) => sock.sendMessage(message.key.remoteJid, { text: body });
   const lower = text.toLowerCase().trim();
@@ -140,21 +411,28 @@ async function handleCommand({ sock, message, text, user, senderPhone }) {
   }
 
   if (lower === "cek sistem" && user.role === "SUPERVISOR") {
-    const result = await callApi("getSystemCheck", {
-      actor_phone: senderPhone, defaults: defaultReminderConfig
+    let result = null;
+    let apiConnected = true;
+    try {
+      result = await callApi("getSystemCheck", { actor_phone: senderPhone, defaults: defaultReminderConfig });
+    } catch (error) {
+      apiConnected = false;
+      logError("Health check API gagal:", error.message);
+    }
+    const checks = result?.checks || [];
+    const sheetChecks = checks.filter((check) => ["Sales", "Setoran", "Periode"].includes(check.name));
+    const sheetsConnected = apiConnected && sheetChecks.some((check) => check.status === "OK");
+    const report = buildHealthCheck({
+      apiConnected, sheetsConnected, checks, operations: result?.operations,
+      socketConnected: whatsappConnected, schedulerRunning,
+      handlerOperational: true, reminderConfig: result?.operations?.reminder || null,
+      uptimeSeconds: process.uptime(), rssBytes: process.memoryUsage().rss,
+      memoryLimitBytes, restartCount: await getPm2RestartCount(),
+      messageCount: messagesProcessed, errorCount: runtimeErrors, lastActivityAt
     });
-    const checks = result.checks || [];
-    const errors = checks.filter((check) => check.status === "ERROR");
-    const warnings = checks.filter((check) => check.status === "WARN");
-    await reply("🔎 Pemeriksaan sistem\n" +
-      "WhatsApp/grup: OK (perintah diterima di grup ini)\n" +
-      "Google Sheets API: OK\n" +
-      checks.map((check) => (check.status === "OK" ? "✅ " : check.status === "WARN" ? "⚠️ " : "❌ ") + check.name + ": " + check.detail).join("\n") +
-      (errors.length ? "\nTindak lanjut: hubungi admin untuk memperbaiki baris ERROR." :
-        warnings.length ? "\nSistem berjalan, tetapi konfigurasi perlu dirapikan." : "\nSemua pemeriksaan lulus."));
+    await reply(report.text);
     return;
   }
-
   if (lower === "reminder" && user.role === "SUPERVISOR") {
     const result = await callApi("getReminderConfig", { defaults: defaultReminderConfig });
     activeReminderConfig = { ...validateReminderConfig(result.reminder), source: result.reminder.source || "SPREADSHEET" };
@@ -210,6 +488,32 @@ async function handleCommand({ sock, message, text, user, senderPhone }) {
     return;
   }
 
+  if (lower === "ranking mingguan" && user.role === "SUPERVISOR") {
+    const result = await callApi("getWeeklyRankingConfig", { actor_phone: senderPhone });
+    const days = ["Minggu", "Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu"];
+    await reply("Ranking mingguan: " + (result.config.enabled ? "ON" : "OFF") +
+      " | " + days[result.config.weekday] + " pukul " + result.config.time + " WIB");
+    return;
+  }
+
+  if (/^setting\s+ranking\s+mingguan\b/i.test(text) && user.role === "SUPERVISOR") {
+    const match = text.match(/^setting\s+ranking\s+mingguan\s+(on|off)\s+(minggu|senin|selasa|rabu|kamis|jumat|sabtu)\s+([0-2]\d:[0-5]\d)$/i);
+    if (!match || Number(match[3].slice(0, 2)) > 23) {
+      await reply("Format: Setting ranking mingguan <ON|OFF> <hari> <HH:MM>\nContoh: Setting ranking mingguan ON Sabtu 20:00");
+      return;
+    }
+    const days = ["minggu", "senin", "selasa", "rabu", "kamis", "jumat", "sabtu"];
+    const result = await callApi("setWeeklyRankingConfig", {
+      actor_phone: senderPhone, message_id: requestId,
+      config: { enabled: match[1].toLowerCase() === "on", weekday: days.indexOf(match[2].toLowerCase()), time: match[3] }
+    });
+    weeklyRankingConfig = result.config;
+    weeklyRankingConfigLastRefreshAt = Date.now();
+    await reply("✅ Jadwal ranking mingguan tersimpan: " +
+      (result.config.enabled ? "ON" : "OFF") + " " + match[2] + " " + result.config.time + " WIB.");
+    return;
+  }
+
   if (lower === "setoran hari ini") {
     const result = await callApi("getMyDeposit", { actor_phone: senderPhone, date: todayJakarta() });
     await reply(result.deposit ? "Setoran hari ini: " + formatRupiah(result.deposit.amount) : "Belum ada setoran hari ini.");
@@ -240,11 +544,10 @@ async function handleCommand({ sock, message, text, user, senderPhone }) {
         return;
       }
     }
-    await callApi("saveDeposit", {
+    await submitDepositTransaction(sock, {
       actor_phone: senderPhone, target_phone: target?.nomor_wa || senderPhone,
       date: todayJakarta(), amount: parsed.amount, message_id: requestId
-    });
-    await reply("✅ Setoran " + (target ? target.nama : user.nama) + " tersimpan: " + formatRupiah(parsed.amount));
+    }, reply);
     return;
   }
 
@@ -282,11 +585,18 @@ async function handleCommand({ sock, message, text, user, senderPhone }) {
       targetPhone = target.nomor_wa;
       targetName = target.nama;
     }
-    await callApi("editDeposit", {
+    const edit = await callApi("editDeposit", {
       actor_phone: senderPhone, target_phone: targetPhone,
       date, amount: parsed.amount, message_id: requestId
     });
     await reply("✅ Setoran " + targetName + " diperbarui untuk " + date + ": " + formatRupiah(parsed.amount));
+    if (!edit.replay) {
+      try {
+        await sendDailyReportUpdate(sock, date);
+      } catch (error) {
+        logError("Pembaruan rekap gagal diproses:", error.message);
+      }
+    }
     return;
   }
 
@@ -398,6 +708,29 @@ async function handleCommand({ sock, message, text, user, senderPhone }) {
   await reply("Format perintah tidak dikenali. Ketik HELP untuk melihat perintah.");
 }
 
+async function sendClaimedDailyReport(sock, date, report) {
+  try {
+    const text = (report.update ? "🔄 Pembaruan rekap\n" : "") + report.text;
+    const sent = await sock.sendMessage(allowedGroupId, { text });
+    await callApi("finishDailyReport", {
+      date, signature: report.signature, success: true,
+      whatsapp_message_id: sent?.key?.id || ""
+    });
+  } catch (error) {
+    try {
+      await callApi("finishDailyReport", { date, signature: report.signature, success: false });
+    } catch (finishError) {
+      logError("Status pengiriman rekap gagal dicatat:", finishError.message);
+    }
+    throw error;
+  }
+}
+
+async function sendDailyReportUpdate(sock, date) {
+  const result = await callApi("claimDailyReport", { date });
+  if (result.report) await sendClaimedDailyReport(sock, date, result.report);
+}
+
 async function runScheduledTasks(sock) {
   if (!allowedGroupId) return;
   const parts = new Intl.DateTimeFormat("en-GB", {
@@ -414,12 +747,35 @@ async function runScheduledTasks(sock) {
     await refreshReminderConfig();
   } catch (error) {
     if (!reminderConfigRefreshErrorAt || Date.now() - reminderConfigRefreshErrorAt >= 5 * 60_000) {
-      console.error("Konfigurasi reminder belum dapat diperbarui; memakai konfigurasi terakhir:", reminderConfigRefreshError(error));
+      logError("Konfigurasi reminder belum dapat diperbarui; memakai konfigurasi terakhir:", reminderConfigRefreshError(error));
       reminderConfigRefreshErrorAt = Date.now();
     }
   }
 
   const clock = time.hour + ":" + time.minute;
+  try {
+    await refreshWeeklyRankingConfig();
+    const weekday = new Date(date + "T00:00:00Z").getUTCDay();
+    const daysSinceRanking = (weekday - weeklyRankingConfig.weekday + 7) % 7;
+    const scheduledDate = new Date(date + "T00:00:00Z");
+    scheduledDate.setUTCDate(scheduledDate.getUTCDate() - daysSinceRanking);
+    const rankingDate = scheduledDate.toISOString().slice(0, 10);
+    if (weeklyRankingConfig.enabled && (daysSinceRanking > 0 || clock >= weeklyRankingConfig.time) &&
+        weeklyRankingCheckedDate !== rankingDate) {
+      const complete = await sendWeeklyRanking(sock, rankingDate);
+      if (complete) weeklyRankingCheckedDate = rankingDate;
+    }
+  } catch (error) {
+    logError("Ranking mingguan gagal diproses:", error.message);
+  }
+  try {
+    if (periodRankingCheckedDate !== date) {
+      const complete = await sendPeriodEndRanking(sock);
+      if (complete) periodRankingCheckedDate = date;
+    }
+  } catch (error) {
+    logError("Ranking akhir periode gagal diproses:", error.message);
+  }
   const [dueSlot] = activeReminderConfig.enabled ? dueReminderSlots(date, clock, activeReminderConfig) : [];
   if (dueSlot) {
     let reminderSales = [];
@@ -444,28 +800,40 @@ async function runScheduledTasks(sock) {
           sales_ids: reminderSales.map((sales) => sales.sales_id)
         });
       } catch {}
-      console.error("Pengingat gagal diproses:", error.message);
+      logError("Pengingat gagal diproses:", error.message);
     }
   }
 
   try {
-    const report = await callApi("claimDailyReport", { date });
+    await recoverPendingTransaction(sock);
+  } catch (error) {
+    logError("Pemeriksaan transaksi tertunda gagal:", error.message);
+  }
+
+  try {
+    const pendingConfirmation = await callApi("claimNextTransactionConfirmation", {
+      outbound_message_id: generateMessageID()
+    });
+    if (pendingConfirmation.transaction) {
+      await sendClaimedTransactionConfirmation(sock, pendingConfirmation.transaction);
+    }
+  } catch (error) {
+    logError("Pemulihan konfirmasi setoran gagal:", error.message);
+  }
+
+  try {
+    await sendDailyReportUpdate(sock, date);
+    const previousReport = await callApi("claimDirtyDailyReport");
+    if (previousReport.report) {
+      await sendClaimedDailyReport(sock, previousReport.report.date, previousReport.report);
+    }
     reportFailureCount = 0;
     reportRetryAfter = 0;
-    if (report.report) {
-      try {
-        const sent = await sock.sendMessage(allowedGroupId, { text: report.report.text });
-        await callApi("finishDailyReport", { date, success: true, whatsapp_message_id: sent?.key?.id || "" });
-      } catch (error) {
-        await callApi("finishDailyReport", { date, success: false });
-        throw error;
-      }
-    }
   } catch (error) {
     reportFailureCount += 1;
     const delay = Math.min(60_000 * 2 ** (reportFailureCount - 1), 15 * 60_000);
     reportRetryAfter = Date.now() + delay;
-    console.error("Rekap otomatis gagal diproses. Coba lagi dalam " + Math.ceil(delay / 60_000) + " menit:", error.message);
+    logError("Rekap otomatis gagal diproses. Coba lagi dalam " + Math.ceil(delay / 60_000) + " menit:", error.message);
   }
 }
 
@@ -475,19 +843,37 @@ async function runScheduledTasksSafely(sock) {
   try {
     await runScheduledTasks(sock);
   } catch {
-    console.error("Pekerjaan terjadwal gagal sebelum selesai. Bot akan mencoba lagi pada pemeriksaan berikutnya.");
+    logError("Pekerjaan terjadwal gagal sebelum selesai. Bot akan mencoba lagi pada pemeriksaan berikutnya.");
   } finally {
     scheduledRunInProgress = false;
   }
 }
 
 async function startBot() {
+  if (activeSocket || connectionStarting) return;
+  connectionStarting = true;
+  try {
   if (!allowedGroupId) throw new Error("BOT_GROUP_ID belum dikonfigurasi.");
   if (!allowedGroupId.endsWith("@g.us")) throw new Error("BOT_GROUP_ID bukan ID grup WhatsApp yang valid.");
   validateApiConfiguration();
   validateReminderConfig(activeReminderConfig);
   const { state, saveCreds } = await useMultiFileAuthState("./auth");
-  const sock = makeWASocket({ auth: state, logger: pino({ level: "silent" }), printQRInTerminal: false });
+  let version = DEFAULT_CONNECTION_CONFIG.version;
+  let versionSource = "default Baileys";
+  try {
+    const latest = await fetchLatestWaWebVersion();
+    if (latest.error) throw latest.error;
+    if (!Array.isArray(latest.version) || latest.version.length !== 3 || !latest.version.every(Number.isInteger)) {
+      throw new Error("Baileys mengembalikan versi WhatsApp Web yang tidak valid.");
+    }
+    version = latest.version;
+    versionSource = "fetchLatestWaWebVersion";
+  } catch (error) {
+    console.warn("Gagal mengambil versi WhatsApp Web; memakai versi bawaan Baileys:", error?.message || error);
+  }
+  console.log("Versi WhatsApp Web:", JSON.stringify(version), "(sumber:", versionSource + ")");
+  const sock = makeWASocket({ version, auth: state, logger: pino({ level: "silent" }), printQRInTerminal: false });
+  activeSocket = sock;
   let scheduler;
   let schedulerStart;
   let schedulerStarted = false;
@@ -498,11 +884,13 @@ async function startBot() {
       qrcode.generate(qr, { small: true });
     }
     if (connection === "open") {
+      whatsappConnected = true;
       reconnectAttempts = 0;
       clearTimeout(reconnectTimer);
       console.log("WhatsApp bot terhubung.");
       if (!schedulerStarted) {
         schedulerStarted = true;
+        schedulerRunning = true;
         runScheduledTasksSafely(sock);
         schedulerStart = setTimeout(() => {
           runScheduledTasksSafely(sock);
@@ -511,20 +899,31 @@ async function startBot() {
       }
     }
     if (connection === "close") {
+      if (activeSocket !== sock) return;
+      activeSocket = undefined;
+      whatsappConnected = false;
+      schedulerRunning = false;
       clearInterval(scheduler);
       clearTimeout(schedulerStart);
-      const statusCode = new Boom(lastDisconnect?.error)?.output?.statusCode;
-      console.warn("Koneksi WhatsApp terputus:", statusCode);
+      const disconnectError = lastDisconnect?.error;
+      const boom = new Boom(disconnectError);
+      console.warn("Koneksi WhatsApp terputus:", {
+        statusCode: boom.output?.statusCode,
+        message: disconnectError?.message || boom.message,
+        output: boom.output,
+        reason: disconnectError?.data?.reason || boom.data?.reason
+      });
+      const statusCode = boom.output?.statusCode;
       if (statusCode !== DisconnectReason.loggedOut && !reconnectTimer) {
         const delay = Math.min(3000 * 2 ** reconnectAttempts, 300_000);
         reconnectAttempts += 1;
         console.warn("Mencoba menyambungkan ulang dalam " + Math.ceil(delay / 1000) + " detik.");
         reconnectTimer = setTimeout(() => {
           reconnectTimer = undefined;
-          startBot().catch((error) => console.error("Reconnect gagal:", error.message));
+          startBot().catch((error) => logError("Reconnect gagal:", error.message));
         }, delay);
       } else {
-        console.error("Sesi WhatsApp logout; pairing ulang diperlukan.");
+        logError("Sesi WhatsApp logout; pairing ulang diperlukan.");
       }
     }
   });
@@ -534,6 +933,7 @@ async function startBot() {
     for (const message of messages) {
       try {
         if (!message?.message || message.key.fromMe) continue;
+        lastActivityAt = new Date();
         const text = getMessageText(message);
         const remoteJid = message.key.remoteJid;
         if (remoteJid?.endsWith("@g.us") && text.toLowerCase().trim() === "info grup") {
@@ -569,26 +969,30 @@ async function startBot() {
           });
         } else {
           await handleCommand({ sock, message, text, user, senderPhone });
+          messagesProcessed++;
         }
         if (messageId) {
           processedMessages.add(messageId);
           if (processedMessages.size > 5000) processedMessages.delete(processedMessages.values().next().value);
         }
       } catch (error) {
+        runtimeErrors++;
         const replyText = formatCommandError(error);
-        console.error("Perintah gagal diproses:", replyText);
+        logError("Perintah gagal diproses:", replyText);
         try {
           await sock.sendMessage(allowedGroupId, { text: replyText });
         } catch {
-          console.error("Balasan error gagal dikirim karena koneksi WhatsApp bermasalah.");
+          logError("Balasan error gagal dikirim karena koneksi WhatsApp bermasalah.");
         }
       }
     }
   });
+  } finally {
+    connectionStarting = false;
+  }
 }
 
 startBot().catch((error) => {
-  console.error("Bot gagal dijalankan:", error.message);
+  logError("Bot gagal dijalankan:", error.message);
   process.exitCode = 1;
 });
-

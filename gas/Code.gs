@@ -15,7 +15,9 @@ const TABLE_HEADERS = {
   Setoran: ["id", "tanggal", "periode_id", "sales_id", "sales_name", "amount", "sender", "timestamp", "status", "updated_at", "message_id"],
   Log_Edit: ["timestamp", "deposit_id", "sales_id", "sales_name", "tanggal", "old_amount", "new_amount", "actor", "reason", "message_id", "status"],
   Reminder_Log: ["tanggal", "waktu", "sales_id", "sales_name", "status", "whatsapp_message_id", "updated_at"],
-  Daily_Report_Log: ["tanggal", "status", "whatsapp_message_id", "updated_at"],
+  Daily_Report_Log: ["tanggal", "status", "whatsapp_message_id", "updated_at", "dirty", "claim_signature", "sent_signature"],
+  Transaction_Log: ["message_id", "actor_phone", "sales_id", "sales_name", "tanggal", "amount", "status", "confirmation_status", "confirmation_message_id", "confirmation_updated_at", "uncertain_notified", "reconcile_attempts", "reconcile_updated_at", "updated_at"],
+  Ranking_Log: ["report_key", "report_type", "period_id", "start_date", "end_date", "status", "whatsapp_message_id", "updated_at"],
   Config_Log: ["timestamp", "actor", "config_key", "old_value", "new_value", "message_id", "status"]
 };
 
@@ -45,6 +47,15 @@ function dispatch(body) {
     case "getActiveSales": return getActiveSalesAction(body);
     case "getSalesDirectory": return getSalesDirectoryAction(body);
     case "setSalesStatus": return setSalesStatus(body);
+    case "registerTransaction": return registerTransaction(body);
+    case "getTransactionStatus": return getTransactionStatus(body);
+    case "markTransactionUncertain": return markTransactionUncertain(body);
+    case "markTransactionRejected": return markTransactionRejected(body);
+    case "claimTransactionUncertainNotice": return claimTransactionUncertainNotice(body);
+    case "claimTransactionConfirmation": return claimTransactionConfirmation(body);
+    case "claimNextTransactionConfirmation": return claimNextTransactionConfirmation(body);
+    case "claimNextPendingTransaction": return claimNextPendingTransaction(body);
+    case "finishTransactionConfirmation": return finishTransactionConfirmation(body);
     case "saveDeposit": return saveDeposit(body);
     case "editDeposit": return editDeposit(body);
     case "getMyDeposit": return getMyDeposit(body);
@@ -60,7 +71,13 @@ function dispatch(body) {
     case "setReminderConfig": return setReminderConfig(body);
     case "getSystemCheck": return getSystemCheck(body);
     case "getReminderConfigHistory": return getReminderConfigHistory(body);
+    case "getWeeklyRankingConfig": return getWeeklyRankingConfigAction(body);
+    case "setWeeklyRankingConfig": return setWeeklyRankingConfig(body);
+    case "claimWeeklyRanking": return claimWeeklyRanking(body);
+    case "claimNextPeriodRanking": return claimNextPeriodRanking(body);
+    case "finishRanking": return finishRanking(body);
     case "claimDailyReport": return claimDailyReport(body);
+    case "claimDirtyDailyReport": return claimDirtyDailyReport(body);
     case "finishDailyReport": return finishDailyReport(body);
     default: throw new Error("Perintah API tidak dikenal.");
   }
@@ -157,6 +174,246 @@ function setSalesStatus(body) {
   });
 }
 
+function registerTransaction(body) {
+  return withLock(function () {
+    const actor = getActor(body.actor_phone);
+    const date = validDate(body.date);
+    const targetPhone = normalizePhone(body.target_phone || body.actor_phone);
+    const target = getActiveSales().find(function (item) { return item.nomor_wa === targetPhone; });
+    if (!target) throw new Error("Sales tidak ditemukan atau tidak aktif.");
+    if (actor.role === "SALES" && (target.nomor_wa !== actor.nomor_wa || date !== todayJakarta())) {
+      throw new Error("Sales hanya boleh memasukkan setoran sendiri untuk hari ini.");
+    }
+    if (actor.role !== "SALES" && actor.role !== "SUPERVISOR") throw new Error("Akses tidak diizinkan.");
+    const amount = validAmount(body.amount);
+    getPeriodForDate(date, date === todayJakarta());
+    assertWorkday(date);
+    const messageId = cleanMessageId(body.message_id);
+    const row = registerTransactionRecord(actor, target, date, amount, messageId);
+    return { registered: true, status: String(value(row, ["status"]) || "PENDING"), transaction: transactionSummary(row) };
+  });
+}
+
+function registerTransactionRecord(actor, target, date, amount, messageId) {
+  const sheet = ensureTable("Transaction_Log");
+  const table = readSheet(sheet);
+  const existing = table.rows.find(function (row) { return String(value(row, ["message_id"])) === messageId; });
+  if (existing) {
+    if (String(value(existing, ["actor_phone"])) !== actor.nomor_wa ||
+        String(value(existing, ["sales_id"])) !== target.sales_id ||
+        rowDate(value(existing, ["tanggal", "date"])) !== date ||
+        Number(value(existing, ["amount", "nominal"])) !== amount) {
+      throw new Error("ID transaksi sudah dipakai oleh permintaan setoran yang berbeda.");
+    }
+    return existing;
+  }
+  appendObject(sheet, {
+    message_id: messageId, actor_phone: actor.nomor_wa, sales_id: target.sales_id,
+    sales_name: target.nama, tanggal: date, amount: amount, status: "PENDING",
+    confirmation_status: "PENDING", confirmation_message_id: "",
+    confirmation_updated_at: "", uncertain_notified: false,
+    reconcile_attempts: 0, reconcile_updated_at: new Date(), updated_at: new Date()
+  });
+  Logger.log(JSON.stringify({ event: "deposit_transaction_registered", status: "PENDING" }));
+  return readSheet(sheet).rows.find(function (row) { return String(value(row, ["message_id"])) === messageId; });
+}
+
+function findTransaction(messageId) {
+  const table = readSheet(ensureTable("Transaction_Log"));
+  return table.rows.find(function (row) { return String(value(row, ["message_id"])) === messageId; }) || null;
+}
+
+function findDepositByMessageId(messageId) {
+  const table = readSheet(ensureTable("Setoran"));
+  return table.rows.find(function (row) { return String(value(row, ["message_id"])) === messageId; }) || null;
+}
+
+function updateTransaction(row, updates) {
+  const sheet = getSheet("Transaction_Log");
+  const table = readSheet(sheet);
+  const current = table.rows.find(function (item) {
+    return String(value(item, ["message_id"])) === String(value(row, ["message_id"]));
+  });
+  if (current) setRowValues(sheet, table.headers, current.rowNumber, updates);
+}
+
+function getTransactionStatus(body) {
+  return withLock(function () {
+    const actor = getActor(body.actor_phone);
+    const messageId = cleanMessageId(body.message_id);
+    const transaction = findTransaction(messageId);
+    if (!transaction) return { status: "NOT_FOUND" };
+    if (String(value(transaction, ["actor_phone"])) !== actor.nomor_wa) throw new Error("Akses transaksi tidak diizinkan.");
+    const deposit = findDepositByMessageId(messageId);
+    if (deposit) {
+      const matches = String(value(deposit, ["sales_id"])) === String(value(transaction, ["sales_id"])) &&
+        rowDate(value(deposit, ["tanggal", "date"])) === rowDate(value(transaction, ["tanggal", "date"])) &&
+        Number(value(deposit, ["amount", "nominal"])) === Number(value(transaction, ["amount", "nominal"])) &&
+        String(value(deposit, ["sender", "penginput"])) === actor.nomor_wa;
+      if (!matches) return { status: "CONFLICT" };
+      updateTransaction(transaction, { status: "SAVED", updated_at: new Date() });
+      return { status: "SAVED", transaction: transactionSummary(transaction) };
+    }
+    return { status: String(value(transaction, ["status"]) || "PENDING"), transaction: transactionSummary(transaction) };
+  });
+}
+
+function transactionSummary(row) {
+  return {
+    message_id: String(value(row, ["message_id"])),
+    sales_id: String(value(row, ["sales_id"])),
+    sales_name: String(value(row, ["sales_name"])),
+    date: rowDate(value(row, ["tanggal", "date"])),
+    amount: Number(value(row, ["amount", "nominal"])),
+    status: String(value(row, ["status"]) || "PENDING"),
+    confirmation_status: String(value(row, ["confirmation_status"]) || "PENDING")
+  };
+}
+
+function markTransactionUncertain(body) {
+  return withLock(function () {
+    const actor = getActor(body.actor_phone);
+    const transaction = findTransaction(cleanMessageId(body.message_id));
+    if (!transaction) return { status: "NOT_FOUND" };
+    if (String(value(transaction, ["actor_phone"])) !== actor.nomor_wa) throw new Error("Akses transaksi tidak diizinkan.");
+    const deposit = findDepositByMessageId(String(value(transaction, ["message_id"])));
+    if (deposit) {
+      const matches = String(value(deposit, ["sales_id"])) === String(value(transaction, ["sales_id"])) &&
+        rowDate(value(deposit, ["tanggal", "date"])) === rowDate(value(transaction, ["tanggal", "date"])) &&
+        Number(value(deposit, ["amount", "nominal"])) === Number(value(transaction, ["amount", "nominal"])) &&
+        String(value(deposit, ["sender", "penginput"])) === actor.nomor_wa;
+      if (matches) {
+        updateTransaction(transaction, { status: "SAVED", updated_at: new Date() });
+        return { status: "SAVED", transaction: transactionSummary(transaction) };
+      }
+      return { status: "CONFLICT" };
+    }
+    updateTransaction(transaction, { status: "UNCERTAIN", updated_at: new Date() });
+    Logger.log(JSON.stringify({ event: "deposit_reconciliation", outcome: "UNCERTAIN" }));
+    return { status: "UNCERTAIN", transaction: transactionSummary(transaction) };
+  });
+}
+
+function markTransactionRejected(body) {
+  return withLock(function () {
+    const actor = getActor(body.actor_phone);
+    const transaction = findTransaction(cleanMessageId(body.message_id));
+    if (!transaction) return {};
+    if (String(value(transaction, ["actor_phone"])) !== actor.nomor_wa) throw new Error("Akses transaksi tidak diizinkan.");
+    if (!findDepositByMessageId(String(value(transaction, ["message_id"])))) {
+      updateTransaction(transaction, { status: "REJECTED", updated_at: new Date() });
+    }
+    return {};
+  });
+}
+
+function claimTransactionUncertainNotice(body) {
+  return withLock(function () {
+    const actor = getActor(body.actor_phone);
+    const transaction = findTransaction(cleanMessageId(body.message_id));
+    if (!transaction || String(value(transaction, ["actor_phone"])) !== actor.nomor_wa) return { claimed: false };
+    if (String(value(transaction, ["uncertain_notified"])).toUpperCase() === "TRUE") return { claimed: false };
+    updateTransaction(transaction, { uncertain_notified: true, updated_at: new Date() });
+    return { claimed: true };
+  });
+}
+
+function claimTransactionConfirmation(body) {
+  return withLock(function () {
+    const messageId = cleanMessageId(body.message_id);
+    const transaction = findTransaction(messageId);
+    if (!transaction) return { transaction: null };
+    if (body.actor_phone) {
+      const actor = getActor(body.actor_phone);
+      if (String(value(transaction, ["actor_phone"])) !== actor.nomor_wa) throw new Error("Akses transaksi tidak diizinkan.");
+    }
+    const deposit = findDepositByMessageId(messageId);
+    if (!deposit ||
+        String(value(deposit, ["sales_id"])) !== String(value(transaction, ["sales_id"])) ||
+        rowDate(value(deposit, ["tanggal", "date"])) !== rowDate(value(transaction, ["tanggal", "date"])) ||
+        Number(value(deposit, ["amount", "nominal"])) !== Number(value(transaction, ["amount", "nominal"])) ||
+        String(value(deposit, ["sender", "penginput"])) !== String(value(transaction, ["actor_phone"]))) return { transaction: null };
+    const status = String(value(transaction, ["confirmation_status"]) || "PENDING").toUpperCase();
+    const claimedAt = new Date(value(transaction, ["confirmation_updated_at"])).getTime();
+    if (status === "SENT" || (status === "CLAIMED" && Number.isFinite(claimedAt) && claimedAt > Date.now() - 5 * 60 * 1000)) {
+      return { transaction: null };
+    }
+    const outboundMessageId = String(value(transaction, ["confirmation_message_id"]) || body.outbound_message_id || "");
+    if (!outboundMessageId) throw new Error("ID konfirmasi tidak tersedia.");
+    updateTransaction(transaction, {
+      status: "SAVED", confirmation_status: "CLAIMED",
+      confirmation_message_id: outboundMessageId, confirmation_updated_at: new Date(), updated_at: new Date()
+    });
+    return { transaction: Object.assign(transactionSummary(transaction), { outbound_message_id: outboundMessageId }) };
+  });
+}
+
+function claimNextPendingTransaction() {
+  return withLock(function () {
+    const rows = readSheet(ensureTable("Transaction_Log")).rows.filter(function (row) {
+      return String(value(row, ["status"])).toUpperCase() === "PENDING";
+    }).sort(function (a, b) {
+      return new Date(value(a, ["updated_at"])).getTime() - new Date(value(b, ["updated_at"])).getTime();
+    });
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      const checkedAt = new Date(value(row, ["reconcile_updated_at"])).getTime();
+      if (Number.isFinite(checkedAt) && checkedAt > Date.now() - 60 * 1000) continue;
+      const messageId = String(value(row, ["message_id"]));
+      const deposit = findDepositByMessageId(messageId);
+      if (deposit &&
+          String(value(deposit, ["sales_id"])) === String(value(row, ["sales_id"])) &&
+          rowDate(value(deposit, ["tanggal", "date"])) === rowDate(value(row, ["tanggal", "date"])) &&
+          Number(value(deposit, ["amount", "nominal"])) === Number(value(row, ["amount", "nominal"])) &&
+          String(value(deposit, ["sender", "penginput"])) === String(value(row, ["actor_phone"]))) {
+        updateTransaction(row, { status: "SAVED", updated_at: new Date() });
+        return { transaction: Object.assign(transactionSummary(row), { actor_phone: String(value(row, ["actor_phone"])), status: "SAVED" }) };
+      }
+      const attempts = Number(value(row, ["reconcile_attempts"]) || 0) + 1;
+      updateTransaction(row, { reconcile_attempts: attempts, reconcile_updated_at: new Date(), updated_at: new Date() });
+      Logger.log(JSON.stringify({ event: "deposit_reconciliation", outcome: "CHECK", attempt: attempts }));
+      return { transaction: Object.assign(transactionSummary(row), {
+        actor_phone: String(value(row, ["actor_phone"])), status: "PENDING", reconcile_attempts: attempts
+      }) };
+    }
+    return { transaction: null };
+  });
+}
+
+function claimNextTransactionConfirmation(body) {
+  const table = readSheet(ensureTable("Transaction_Log"));
+  const rows = table.rows.filter(function (row) {
+    const status = String(value(row, ["status"])).toUpperCase();
+    const confirmation = String(value(row, ["confirmation_status"])).toUpperCase();
+    return (status === "PENDING" || status === "SAVED" || status === "UNCERTAIN") && confirmation !== "SENT";
+  }).sort(function (a, b) {
+    return new Date(value(a, ["updated_at"])).getTime() - new Date(value(b, ["updated_at"])).getTime();
+  });
+  for (let i = 0; i < rows.length; i++) {
+    const claim = claimTransactionConfirmation({
+      message_id: String(value(rows[i], ["message_id"])),
+      outbound_message_id: body.outbound_message_id
+    });
+    if (claim.transaction) return claim;
+  }
+  return { transaction: null };
+}
+
+function finishTransactionConfirmation(body) {
+  return withLock(function () {
+    const transaction = findTransaction(cleanMessageId(body.message_id));
+    if (!transaction) return {};
+    if (String(value(transaction, ["confirmation_message_id"])) !== String(body.outbound_message_id || "") ||
+        String(value(transaction, ["confirmation_status"])).toUpperCase() !== "CLAIMED") return {};
+    updateTransaction(transaction, {
+      confirmation_status: body.success === true ? "SENT" : "PENDING",
+      confirmation_updated_at: new Date(), updated_at: new Date()
+    });
+    Logger.log(JSON.stringify({ event: "deposit_confirmation", outcome: body.success === true ? "SENT" : "RETRY" }));
+    return {};
+  });
+}
+
 function saveDeposit(body) {
   return withLock(function () {
     const actor = getActor(body.actor_phone);
@@ -175,16 +432,31 @@ function saveDeposit(body) {
     const sheet = ensureTable("Setoran");
     const table = readSheet(sheet);
     const messageId = cleanMessageId(body.message_id);
-    const replay = messageId && (findEditLog(messageId) || findMessage(messageId));
+    const transaction = registerTransactionRecord(actor, target, date, amount, messageId);
+    if (String(value(transaction, ["status"])).toUpperCase() === "REJECTED") {
+      throw new Error("Transaksi setoran ini sudah ditolak.");
+    }
+    const replay = table.rows.find(function (row) {
+      return String(value(row, ["message_id"])) === messageId;
+    });
     if (replay) {
-      if (actor.role === "SUPERVISOR" && replay._table === "Setoran") ensureSupervisorSaveLog(replay, actor, messageId);
+      const matches = depositMatchesSales(replay, target) &&
+        rowDate(value(replay, ["tanggal", "date"])) === date &&
+        Number(value(replay, ["amount", "nominal"])) === amount &&
+        String(value(replay, ["sender", "penginput"])) === actor.nomor_wa;
+      if (!matches) throw new Error("ID transaksi sudah dipakai oleh setoran yang berbeda.");
+      updateTransaction(transaction, { status: "SAVED", updated_at: new Date() });
+      if (actor.role === "SUPERVISOR") ensureSupervisorSaveLog(replay, actor, messageId);
       return { replay: true, deposit_id: replay.id || replay.deposit_id || "" };
     }
     const existing = table.rows.find(function (row) {
       return depositMatchesSales(row, target) &&
         rowDate(value(row, ["tanggal", "date"])) === date && isActive(value(row, ["status"]));
     });
-    if (existing) throw new Error("Setoran hari ini sudah ada. Gunakan Edit setoran.");
+    if (existing) {
+      updateTransaction(transaction, { status: "REJECTED", updated_at: new Date() });
+      throw new Error("Setoran hari ini sudah ada. Gunakan Edit setoran.");
+    }
     const id = Utilities.getUuid();
     const now = new Date();
     appendObject(sheet, {
@@ -192,6 +464,8 @@ function saveDeposit(body) {
       sales_name: target.nama, amount: amount, sender: actor.nomor_wa,
       timestamp: now, status: "AKTIF", updated_at: now, message_id: messageId
     });
+    updateTransaction(transaction, { status: "SAVED", updated_at: new Date() });
+    Logger.log(JSON.stringify({ event: "deposit_reconciliation", outcome: "SAVED" }));
     if (actor.role === "SUPERVISOR") {
       appendEditLog({
         timestamp: now, deposit_id: id, sales_id: target.sales_id, sales_name: target.nama,
@@ -249,6 +523,7 @@ function editDeposit(body) {
       amount: newAmount, updated_at: now, message_id: messageId
     });
     if (editLog) setRowValues(getSheet("Log_Edit"), readSheet(getSheet("Log_Edit")).headers, editLog.rowNumber, { status: "TERKIRIM" });
+    markDailyReportDirty(date);
     return { deposit_id: String(value(match, ["id"]) || "") };
   });
 }
@@ -433,7 +708,19 @@ function getSystemCheck(body) {
   } catch (error) {
     checks.push({ name: "Pengaturan reminder", status: "ERROR", detail: safeError(error) });
   }
-  return { checks: checks };
+  let operations = {};
+  try {
+    operations.active_sales = getActiveSales().length;
+    const period = getActivePeriod(todayJakarta(), true);
+    operations.period = {
+      start_date: period.start_date, end_date: period.end_date,
+      daily_target: period.daily_target, effective_days: period.effective_days
+    };
+    operations.reminder = effectiveReminderConfig(body.defaults || {});
+  } catch (error) {
+    operations.error = safeError(error);
+  }
+  return { checks: checks, operations: operations };
 }
 
 function getReminderConfigHistory(body) {
@@ -655,9 +942,213 @@ function recordReminder(body) {
   });
 }
 
+
+function weeklyRankingDefaults() {
+  return { enabled: true, weekday: 6, time: "20:00" };
+}
+
+function getWeeklyRankingConfigAction(body) {
+  if (body.actor_phone) getActor(body.actor_phone, ["SUPERVISOR"]);
+  const raw = setting("WEEKLY_RANKING_CONFIG");
+  const config = raw ? JSON.parse(raw) : weeklyRankingDefaults();
+  if (typeof config.enabled !== "boolean" || !Number.isInteger(config.weekday) || config.weekday < 0 || config.weekday > 6 ||
+      !/^([01]\d|2[0-3]):[0-5]\d$/.test(String(config.time))) throw new Error("Konfigurasi ranking mingguan tidak valid.");
+  return { config: config };
+}
+
+function setWeeklyRankingConfig(body) {
+  return withLock(function () {
+    const actor = getActor(body.actor_phone, ["SUPERVISOR"]);
+    const messageId = cleanMessageId(body.message_id);
+    const config = body.config || {};
+    if (typeof config.enabled !== "boolean" || !Number.isInteger(config.weekday) || config.weekday < 0 || config.weekday > 6 ||
+        !/^([01]\d|2[0-3]):[0-5]\d$/.test(String(config.time))) throw new Error("Format ranking: aktif/nonaktif, hari 0-6, dan jam HH:MM.");
+    const logSheet = ensureTable("Config_Log");
+    const log = readSheet(logSheet);
+    const existing = log.rows.find(function (row) { return String(value(row, ["message_id"])) === messageId; });
+    if (existing) return { config: JSON.parse(value(existing, ["new_value"])) };
+    const old = getWeeklyRankingConfigAction({}).config;
+    const serialized = JSON.stringify({ enabled: config.enabled, weekday: config.weekday, time: config.time });
+    writeSetting("WEEKLY_RANKING_CONFIG", serialized, "Jadwal ranking mingguan");
+    appendObject(logSheet, {
+      timestamp: new Date(), actor: actor.nomor_wa, config_key: "WEEKLY_RANKING_CONFIG",
+      old_value: JSON.stringify(old), new_value: serialized, message_id: messageId, status: "APPLIED"
+    });
+    return { config: JSON.parse(serialized) };
+  });
+}
+
+function buildWeeklyRanking(date) {
+  const period = getActivePeriod(date, false);
+  const endDate = date < period.end_date ? date : period.end_date;
+  let elapsedDays = 0;
+  for (let cursor = period.start_date; cursor <= endDate; cursor = addDays(cursor, 1)) {
+    if (isWorkday(cursor)) elapsedDays++;
+  }
+  elapsedDays = Math.min(elapsedDays, period.effective_days);
+  if (!elapsedDays) return null;
+  const sales = getActiveSales();
+  const activeIds = sales.map(function (person) { return person.sales_id; });
+  const rows = deposits().filter(function (row) {
+    return activeIds.indexOf(row.sales_id) >= 0 && row.date >= period.start_date && row.date <= endDate;
+  });
+  const ranking = sales.map(function (person) {
+    const own = rows.filter(function (row) { return row.sales_id === person.sales_id; });
+    const total = own.reduce(function (sum, row) { return sum + row.amount; }, 0);
+    const byDate = {};
+    own.forEach(function (row) { byDate[row.date] = (byDate[row.date] || 0) + row.amount; });
+    const target = period.daily_target * elapsedDays;    return {
+      sales_id: person.sales_id, name: person.nama, total: total, target: target,
+      achievement: percent(total, target),
+      achieved_days: Math.min(elapsedDays, Object.keys(byDate).filter(function (day) {
+        return isWorkday(day) && byDate[day] >= period.daily_target;
+      }).length)
+    };
+  }).sort(function (a, b) { return b.achievement - a.achievement || b.total - a.total; });
+  const total = ranking.reduce(function (sum, item) { return sum + item.total; }, 0);
+  const teamTarget = ranking.length * period.daily_target * elapsedDays;
+  return {
+    period_id: period.id, start_date: period.start_date, end_date: endDate, effective_days: elapsedDays,
+    daily_target: period.daily_target, ranking: ranking.slice(0, 3), active_sales: ranking.length,
+    team_total: total, team_target: teamTarget, team_achievement: percent(total, teamTarget)
+  };
+}
+
+function claimWeeklyRanking(body) {
+  const date = validDate(body.date);
+  if (date > todayJakarta()) return { report: null };
+  return withLock(function () {
+    const report = buildWeeklyRanking(date);
+    if (!report) return { report: null, complete: true };
+    const key = "WEEKLY:" + report.period_id + ":" + date;
+    const sheet = ensureTable("Ranking_Log");
+    const table = readSheet(sheet);
+    const existing = table.rows.find(function (row) { return String(value(row, ["report_key"])) === key; });
+    const status = existing && String(value(existing, ["status"])).toUpperCase();
+    const updatedAt = existing && new Date(value(existing, ["updated_at"])).getTime();
+    const lease = Date.now() - 5 * 60 * 1000;
+    if (status === "TERKIRIM") return { report: null, complete: true };
+    if ((status === "CLAIMED" && Number.isFinite(updatedAt) && updatedAt > lease) ||
+        (status === "GAGAL" && Number.isFinite(updatedAt) && updatedAt > Date.now() - 60 * 1000)) return { report: null, complete: false };
+    const outboundId = String(value(existing, ["whatsapp_message_id"]) || body.outbound_message_id || "");
+    if (!outboundId) throw new Error("ID pesan ranking tidak tersedia.");
+    if (existing) setRowValues(sheet, table.headers, existing.rowNumber, {
+      status: "CLAIMED", whatsapp_message_id: outboundId, updated_at: new Date()
+    });
+    else appendObject(sheet, {
+      report_key: key, report_type: "WEEKLY", period_id: report.period_id,
+      start_date: report.start_date, end_date: date, status: "CLAIMED", whatsapp_message_id: outboundId, updated_at: new Date()
+    });
+    return { report: Object.assign({ report_key: key, outbound_message_id: outboundId }, report) };
+  });
+}
+
+function finishRanking(body) {
+  return withLock(function () {
+    const key = String(body.report_key || "");
+    const sheet = ensureTable("Ranking_Log");
+    const table = readSheet(sheet);
+    const row = table.rows.find(function (item) { return String(value(item, ["report_key"])) === key; });
+    if (!row || String(value(row, ["status"])).toUpperCase() !== "CLAIMED") return {};
+    setRowValues(sheet, table.headers, row.rowNumber, {
+      status: body.success === true ? "TERKIRIM" : "GAGAL",
+      whatsapp_message_id: String(body.whatsapp_message_id || value(row, ["whatsapp_message_id"]) || ""), updated_at: new Date()
+    });
+    return {};
+  });
+}
+
+function buildPeriodEndRanking(period) {
+  const allSales = getSalesDirectory(false);
+  const activeIds = getActiveSales().map(function (person) { return person.sales_id; });
+  const rows = deposits().filter(function (row) {
+    return row.date >= period.start_date && row.date <= period.end_date;
+  });
+  const eligible = allSales.filter(function (person) {
+    return activeIds.indexOf(person.sales_id) >= 0 || rows.some(function (row) { return row.sales_id === person.sales_id; });
+  });
+  const target = period.daily_target * period.effective_days;
+  const ranking = eligible.map(function (person) {
+    const own = rows.filter(function (row) { return row.sales_id === person.sales_id; });
+    const total = own.reduce(function (sum, row) { return sum + row.amount; }, 0);
+    const byDate = {};
+    own.forEach(function (row) { byDate[row.date] = (byDate[row.date] || 0) + row.amount; });
+    const achievedDays = Math.min(period.effective_days, Object.keys(byDate).filter(function (date) {
+      return isWorkday(date) && byDate[date] >= period.daily_target;
+    }).length);
+    return {
+      sales_id: person.sales_id, name: person.nama, total: total, target: target,
+      achievement: percent(total, target), achieved_days: achievedDays,
+      missed_days: Math.max(0, period.effective_days - achievedDays)
+    };
+  }).sort(function (a, b) { return b.achievement - a.achievement || b.total - a.total; });
+  const teamTotal = ranking.reduce(function (sum, person) { return sum + person.total; }, 0);
+  const teamTarget = ranking.length * target;
+  return {
+    period_id: period.id, start_date: period.start_date, end_date: period.end_date,
+    effective_days: period.effective_days, daily_target: period.daily_target,
+    ranking: ranking.slice(0, 3), active_sales: activeIds.length, ranked_sales: ranking.length,
+    team_total: teamTotal, team_target: teamTarget, team_achievement: percent(teamTotal, teamTarget),
+    team_shortfall: Math.max(0, teamTarget - teamTotal)
+  };
+}
+
+function claimNextPeriodRanking(body) {
+  return withLock(function () {
+    const periods = readTable("Periode", []).rows.map(function (row) {
+    return {
+      id: String(value(row, ["id", "periode_id"]) || ""),
+      start_date: rowDate(value(row, ["start_date", "tanggal_mulai", "mulai", "start"])),
+      end_date: rowDate(value(row, ["end_date", "tanggal_selesai", "selesai", "end"]))
+    };
+  }).filter(function (period) { return period.start_date && period.end_date && period.end_date <= todayJakarta(); })
+    .sort(function (a, b) { return a.end_date.localeCompare(b.end_date); });
+  const seen = {};
+  let pending = false;
+  for (let i = 0; i < periods.length; i++) {
+    const candidate = periods[i];
+    const period = getActivePeriod(candidate.end_date, false);
+    const identity = (period.id || "PERIOD") + ":" + period.start_date + ":" + period.end_date;
+    if (seen[identity]) continue;
+    seen[identity] = true;
+    const key = "PERIOD:" + identity;
+    const sheet = ensureTable("Ranking_Log");
+    const table = readSheet(sheet);
+    const existing = table.rows.find(function (row) { return String(value(row, ["report_key"])) === key; });
+    const status = existing && String(value(existing, ["status"])).toUpperCase();
+    const updatedAt = existing && new Date(value(existing, ["updated_at"])).getTime();
+    if (status === "TERKIRIM") continue;
+    if ((status === "CLAIMED" && Number.isFinite(updatedAt) && updatedAt > Date.now() - 5 * 60 * 1000) ||
+        (status === "GAGAL" && Number.isFinite(updatedAt) && updatedAt > Date.now() - 60 * 1000)) {
+      pending = true;
+      continue;
+    }
+    const report = buildPeriodEndRanking(period);
+    const outboundId = String(value(existing, ["whatsapp_message_id"]) || body.outbound_message_id || "");
+    if (!outboundId) throw new Error("ID pesan ranking tidak tersedia.");
+    if (existing) setRowValues(sheet, table.headers, existing.rowNumber, {
+      status: "CLAIMED", whatsapp_message_id: outboundId, updated_at: new Date()
+    });
+    else appendObject(sheet, {
+      report_key: key, report_type: "PERIOD", period_id: identity,
+      start_date: period.start_date, end_date: period.end_date,
+      status: "CLAIMED", whatsapp_message_id: outboundId, updated_at: new Date()
+    });
+    return { report: Object.assign({ report_key: key, outbound_message_id: outboundId }, report) };
+  }
+    return { report: null, complete: !pending };
+  });
+}
+
+function addDays(date, days) {
+  const value = new Date(date + "T00:00:00Z");
+  value.setUTCDate(value.getUTCDate() + days);
+  return value.toISOString().slice(0, 10);
+}
+
 function claimDailyReport(body) {
   const date = validDate(body.date);
-  if (date !== todayJakarta() || !isWorkday(date)) return { report: null };
+  if (!isWorkday(date)) return { report: null };
   return withLock(function () {
     const sales = getActiveSales();
     if (!sales.length) return { report: null };
@@ -665,15 +1156,22 @@ function claimDailyReport(body) {
     const table = readSheet(sheet);
     const existing = table.rows.find(function (row) { return rowDate(value(row, ["tanggal", "date"])) === date; });
     const existingStatus = existing && String(value(existing, ["status"])).toUpperCase();
+    const dirty = existing && String(value(existing, ["dirty"])).toUpperCase() === "TRUE";
+    const previouslySent = Boolean(existing && (value(existing, ["sent_signature"]) || existingStatus === "TERKIRIM"));
+    if (date !== todayJakarta() && (!previouslySent || !dirty)) return { report: null };
     const leaseCutoff = Date.now() - 5 * 60 * 1000;
     const claimedAt = existing && new Date(value(existing, ["updated_at"])).getTime();
-    if (existingStatus && existingStatus !== "GAGAL" &&
-        (existingStatus !== "CLAIMED" || (Number.isFinite(claimedAt) && claimedAt > leaseCutoff))) return { report: null };
+    if (existingStatus === "CLAIMED" && Number.isFinite(claimedAt) && claimedAt > leaseCutoff) return { report: null };
+    if (existingStatus === "TERKIRIM" && !dirty) return { report: null };
     const today = deposits().filter(function (row) { return row.date === date && row.active; });
     if (!sales.every(function (person) { return today.some(function (row) { return row.sales_id === person.sales_id; }); })) {
       return { report: null };
     }
-    const period = getPeriodForDate(date, true);
+    const signature = JSON.stringify(sales.map(function (person) {
+      const row = today.find(function (item) { return item.sales_id === person.sales_id; });
+      return [person.sales_id, row.amount];
+    }));
+    const period = getPeriodForDate(date, date === todayJakarta());
     const details = sales.map(function (person) {
       const row = today.find(function (item) { return item.sales_id === person.sales_id; });
       return person.nama + ": " + formatRupiah(row.amount) + (row.amount >= period.daily_target ? " ✅" : " ❌");
@@ -686,9 +1184,14 @@ function claimDailyReport(body) {
     const text = "📊 Rekap setoran " + date + "\n" + details.join("\n") +
       "\nTotal: " + formatRupiah(total) + "\nTarget tim: " + formatRupiah(target) +
       "\nPencapaian: " + percent(total, target) + "%";
-    if (existing) setRowValues(sheet, table.headers, existing.rowNumber, { status: "CLAIMED", updated_at: new Date() });
-    else appendObject(sheet, { tanggal: date, status: "CLAIMED", whatsapp_message_id: "", updated_at: new Date() });
-    return { report: { text: text } };
+    if (existing) setRowValues(sheet, table.headers, existing.rowNumber, {
+      status: "CLAIMED", dirty: true, claim_signature: signature, updated_at: new Date()
+    });
+    else appendObject(sheet, {
+      tanggal: date, status: "CLAIMED", whatsapp_message_id: "", updated_at: new Date(),
+      dirty: true, claim_signature: signature, sent_signature: ""
+    });
+    return { report: { date: date, text: text, signature: signature, update: previouslySent } };
   });
 }
 
@@ -699,12 +1202,52 @@ function finishDailyReport(body) {
     const table = readSheet(sheet);
     const row = table.rows.find(function (item) { return rowDate(value(item, ["tanggal", "date"])) === date; });
     if (!row) throw new Error("Penanda rekap harian tidak ditemukan.");
+    const signature = String(body.signature || "");
+    if (!signature || String(value(row, ["claim_signature"]) || "") !== signature) return {};
+    const latestSignature = dailyReportSignature(date);
+    const sent = body.success === true;
     setRowValues(sheet, table.headers, row.rowNumber, {
-      status: body.success === true ? "TERKIRIM" : "GAGAL",
-      whatsapp_message_id: String(body.whatsapp_message_id || ""), updated_at: new Date()
+      status: sent ? "TERKIRIM" : "GAGAL",
+      whatsapp_message_id: String(body.whatsapp_message_id || ""), updated_at: new Date(),
+      sent_signature: sent ? signature : value(row, ["sent_signature"]),
+      dirty: !sent || latestSignature !== signature
     });
     return {};
   });
+}
+
+function claimDirtyDailyReport() {
+  const sheet = getSheetIfExists("Daily_Report_Log");
+  if (!sheet || sheet.getLastRow() < 2) return { report: null };
+  const dates = readSheet(sheet).rows.filter(function (row) {
+    const date = rowDate(value(row, ["tanggal", "date"]));
+    return date && date < todayJakarta() &&
+      String(value(row, ["dirty"])).toUpperCase() === "TRUE";
+  }).map(function (row) { return rowDate(value(row, ["tanggal", "date"])); }).sort();
+  for (let i = 0; i < dates.length; i++) {
+    const result = claimDailyReport({ date: dates[i] });
+    if (result.report) return result;
+  }
+  return { report: null };
+}
+
+function markDailyReportDirty(date) {
+  const sheet = getSheetIfExists("Daily_Report_Log");
+  if (!sheet || sheet.getLastRow() < 2) return;
+  const table = readSheet(ensureTable("Daily_Report_Log"));
+  const row = table.rows.find(function (item) { return rowDate(value(item, ["tanggal", "date"])) === date; });
+  if (row) setRowValues(sheet, table.headers, row.rowNumber, { dirty: true, updated_at: new Date() });
+}
+
+function dailyReportSignature(date) {
+  const sales = getActiveSales();
+  if (!sales.length) return "";
+  const rows = deposits().filter(function (row) { return row.date === date && row.active; });
+  if (!sales.every(function (person) { return rows.some(function (row) { return row.sales_id === person.sales_id; }); })) return "";
+  return JSON.stringify(sales.map(function (person) {
+    const row = rows.find(function (item) { return item.sales_id === person.sales_id; });
+    return [person.sales_id, row.amount];
+  }));
 }
 
 function appendEditLog(data) {
@@ -1019,6 +1562,7 @@ function normalizeHeader(value) {
 }
 
 function value(row, aliases) {
+  if (!row) return "";
   for (let i = 0; i < aliases.length; i++) {
     const key = normalizeHeader(aliases[i]);
     if (row[key] !== undefined) return row[key];
@@ -1073,5 +1617,4 @@ function json(value) {
   return ContentService.createTextOutput(JSON.stringify(value))
     .setMimeType(ContentService.MimeType.JSON);
 }
-
 

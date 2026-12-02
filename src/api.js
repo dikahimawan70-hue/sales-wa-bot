@@ -14,6 +14,12 @@ export function validateApiConfiguration(config = { url, secret }) {
   }
 }
 
+function apiError(message, code) {
+  const error = new Error(message);
+  error.code = code;
+  return error;
+}
+
 export async function callApi(action, extra = {}) {
   validateApiConfiguration();
 
@@ -27,19 +33,22 @@ export async function callApi(action, extra = {}) {
     });
   } catch (error) {
     if (error.name === "TimeoutError" || error.name === "AbortError") {
-      throw new Error("Layanan data tidak merespons tepat waktu.");
+      throw apiError("Layanan data tidak merespons tepat waktu.", "API_TIMEOUT");
     }
-    throw new Error("Layanan data tidak dapat dihubungi.");
+    throw apiError("Layanan data tidak dapat dihubungi.", "API_NETWORK");
   }
 
   let result;
   try {
     result = await response.json();
   } catch {
-    throw new Error("Layanan data mengirim respons yang tidak valid.");
+    throw apiError("Layanan data mengirim respons yang tidak valid.", "API_INVALID_RESPONSE");
   }
-  if (!response.ok || result.success !== true) {
-    throw new Error(result.error || "Permintaan data gagal.");
+  if (!response.ok) {
+    throw apiError(result.error || "Permintaan data gagal.", response.status >= 500 ? "API_SERVER" : "API_REJECTED");
+  }
+  if (result.success !== true) {
+    throw apiError(result.error || "Permintaan data gagal.", "API_REJECTED");
   }
   return result;
 }

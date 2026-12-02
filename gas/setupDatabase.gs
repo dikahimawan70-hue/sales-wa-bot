@@ -23,8 +23,15 @@ function setupDatabase() {
       "Tanggal", "Waktu", "Sales ID", "Nama Sales", "Status", "WhatsApp Message ID", "Waktu Update"
     ],
     Daily_Report_Log: [
-      "Tanggal", "Status", "WhatsApp Message ID", "Waktu Update"
-    ]
+      "Tanggal", "Status", "WhatsApp Message ID", "Waktu Update",
+      "Dirty", "Claim Signature", "Sent Signature"
+    ],
+    Transaction_Log: [
+      "Message ID", "Actor Phone", "Sales ID", "Sales Name", "Tanggal", "Amount",
+      "Status", "Confirmation Status", "Confirmation Message ID",
+      "Confirmation Updated At", "Uncertain Notified", "Reconcile Attempts", "Reconcile Updated At", "Updated At"
+    ],
+    Ranking_Log: ["Report Key", "Report Type", "Period ID", "Start Date", "End Date", "Status", "WhatsApp Message ID", "Updated At"]
   };
 
   Object.entries(structures).forEach(([name, headers]) => {
