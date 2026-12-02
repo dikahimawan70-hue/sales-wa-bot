@@ -527,3 +527,244 @@ test("legacy reminder settings accept second precision and the old REMINDER_INTE
     { enabled: true, start: "18:00", end: "22:00", interval_minutes: 60 }
   );
 });
+
+test("daily recap updates after repeated edits and coalesces concurrent claims", () => {
+  const api = makeApi();
+  const deposits = api.tables.get("Setoran");
+  deposits.rows.push(["deposit-today", api.today, "P1", "S1", "TEST_SALES_A", 100000, "1", new Date(), "AKTIF", "", "initial"]);
+
+  const first = api.post("claimDailyReport", { date: api.today }).report;
+  assert.ok(first);
+  assert.equal(api.post("claimDailyReport", { date: api.today }).report, null);
+  api.post("finishDailyReport", { date: api.today, signature: first.signature, success: true });
+
+  const edit = (amount, messageId) => api.post("editDeposit", {
+    actor_phone: "1", target_phone: "1", date: api.today, amount, message_id: messageId
+  });
+  edit(300000, "edit-a");
+  const inFlight = api.post("claimDailyReport", { date: api.today }).report;
+  assert.equal(inFlight.update, true);
+  edit(750000, "edit-b");
+  api.post("finishDailyReport", { date: api.today, signature: inFlight.signature, success: true });
+
+  const latest = api.post("claimDailyReport", { date: api.today }).report;
+  assert.ok(latest);
+  assert.match(latest.text, /750\.000/);
+  assert.equal(api.post("claimDailyReport", { date: api.today }).report, null);
+  api.post("finishDailyReport", { date: api.today, signature: latest.signature, success: true });
+  assert.equal(api.post("claimDailyReport", { date: api.today }).report, null);
+  assert.equal(api.tables.get("Log_Edit").rows.length, 3);
+});
+
+test("historical supervisor edits dirty only that date's previously sent recap", () => {
+  const api = makeApi();
+  const date = "2026-11-20";
+  api.tables.get("Setoran").rows.push(["deposit-past", date, "P1", "S1", "TEST_SALES_A", 100000, "3", new Date(), "AKTIF", "", "initial"]);
+  api.tables.set("Daily_Report_Log", makeSheet("Daily_Report_Log", [
+    ["tanggal", "status", "whatsapp_message_id", "updated_at", "dirty", "claim_signature", "sent_signature"],
+    [date, "TERKIRIM", "wa-report-1", new Date(), false, "old-claim", "old-signature"]
+  ]));
+
+  const edited = api.post("editDeposit", {
+    actor_phone: "TEST_PHONE_3", target_phone: "TEST_PHONE_1", date,
+    amount: 850000, message_id: "past-edit"
+  });
+  assert.equal(edited.success, true, JSON.stringify(edited));
+  const recap = api.post("claimDirtyDailyReport").report;
+  assert.equal(recap.date, date);
+  assert.equal(recap.update, true);
+  assert.match(recap.text, /850\.000/);
+  assert.equal(api.post("claimDailyReport", { date: api.today }).report, null);
+});
+
+test("registered transactions reconcile an already saved deposit and claim one confirmation", () => {
+  const api = makeApi();
+  const transaction = {
+    actor_phone: "TEST_PHONE_1", target_phone: "TEST_PHONE_1", date: api.today,
+    amount: 500000, message_id: "wa-inbound-1"
+  };
+  assert.equal(api.post("registerTransaction", transaction).status, "PENDING");
+  assert.equal(api.post("getTransactionStatus", transaction).status, "PENDING");
+
+  assert.equal(api.post("saveDeposit", transaction).success, true);
+  const found = api.post("getTransactionStatus", transaction);
+  assert.equal(found.status, "SAVED");
+  assert.equal(found.transaction.sales_id, "S1");
+  assert.equal(found.transaction.amount, 500000);
+
+  const first = api.post("claimTransactionConfirmation", {
+    ...transaction, outbound_message_id: "wa-outbound-1"
+  });
+  assert.equal(first.transaction.outbound_message_id, "wa-outbound-1");
+  assert.equal(api.post("claimTransactionConfirmation", {
+    ...transaction, outbound_message_id: "wa-outbound-2"
+  }).transaction, null);
+  api.post("finishTransactionConfirmation", {
+    message_id: transaction.message_id, outbound_message_id: "wa-outbound-1", success: true
+  });
+  assert.equal(api.post("claimNextTransactionConfirmation", {
+    outbound_message_id: "wa-outbound-3"
+  }).transaction, null);
+  assert.equal(api.tables.get("Setoran").rows.length, 2);
+});
+
+test("uncertain transaction is never auto-saved and message IDs cannot change payload", () => {
+  const api = makeApi();
+  const transaction = {
+    actor_phone: "TEST_PHONE_1", target_phone: "TEST_PHONE_1", date: api.today,
+    amount: 500000, message_id: "wa-pending-1"
+  };
+  api.post("registerTransaction", transaction);
+  assert.equal(api.post("getTransactionStatus", transaction).status, "PENDING");
+  assert.equal(api.post("claimNextTransactionConfirmation", {
+    outbound_message_id: "wa-outbound-pending"
+  }).transaction, null);
+
+  assert.match(api.post("registerTransaction", { ...transaction, amount: 700000 }).error, /ID transaksi sudah dipakai/i);
+  assert.equal(api.tables.get("Setoran").rows.length, 1);
+  assert.equal(api.post("markTransactionUncertain", transaction).status, "UNCERTAIN");
+  assert.equal(api.post("getTransactionStatus", transaction).status, "UNCERTAIN");
+  assert.equal(api.tables.get("Setoran").rows.length, 1);
+});
+
+test("a late save after uncertainty becomes confirmable after a restart", () => {
+  const api = makeApi();
+  const transaction = {
+    actor_phone: "TEST_PHONE_1", target_phone: "TEST_PHONE_1", date: api.today,
+    amount: 650000, message_id: "wa-late-save"
+  };
+  api.post("registerTransaction", transaction);
+  api.post("markTransactionUncertain", transaction);
+  api.post("saveDeposit", transaction);
+
+  const claim = api.post("claimNextTransactionConfirmation", {
+    outbound_message_id: "wa-stable-outbound"
+  });
+  assert.equal(claim.transaction.message_id, transaction.message_id);
+  assert.equal(claim.transaction.amount, transaction.amount);
+  assert.equal(api.post("getTransactionStatus", transaction).status, "SAVED");
+});
+
+test("pending reconciliation survives a restart and never re-saves automatically", () => {
+  const api = makeApi();
+  const transaction = {
+    actor_phone: "TEST_PHONE_1", target_phone: "TEST_PHONE_1", date: api.today,
+    amount: 400000, message_id: "wa-restart-pending"
+  };
+  api.post("registerTransaction", transaction);
+  const log = api.tables.get("Transaction_Log");
+  const row = log.rows[1];
+  row[log.rows[0].indexOf("reconcile_updated_at")] = new Date("2026-11-23T02:00:00Z");
+
+  const recovery = api.post("claimNextPendingTransaction");
+  assert.equal(recovery.transaction.status, "PENDING");
+  assert.equal(recovery.transaction.reconcile_attempts, 1);
+  assert.equal(api.tables.get("Setoran").rows.length, 1);
+
+  api.post("saveDeposit", transaction);
+  const recovered = api.post("claimNextTransactionConfirmation", {
+    outbound_message_id: "wa-restart-outbound"
+  });
+  assert.equal(recovered.transaction.status, "SAVED");
+  assert.equal(api.tables.get("Setoran").rows.length, 2);
+});
+
+test("weekly ranking uses active sales, capped effective days, holidays, and claims once", () => {
+  const api = makeApi();
+  const period = api.tables.get("Periode");
+  period.rows[1][period.rows[0].indexOf("start_date")] = "2026-11-16";
+  period.rows[1][period.rows[0].indexOf("end_date")] = "2026-11-30";
+  period.rows[1][period.rows[0].indexOf("effective_days")] = 3;
+  const settings = makeSheet("Pengaturan", [
+    ["Parameter", "Nilai", "Keterangan"],
+    ["HOLIDAY_DATES", "2026-11-17", ""]
+  ]);
+  api.tables.set("Pengaturan", settings);
+  api.tables.get("User").rows.push(["TEST_PHONE_4", "TEST_SALES_C", "SALES", "S3", "AKTIF"]);
+  api.tables.get("Sales").rows.push(["S3", "TEST_SALES_C", "AKTIF"]);
+  const deposits = api.tables.get("Setoran");
+  const add = (date, salesId, name, amount) => deposits.rows.push([
+    "d-" + deposits.rows.length, date, "P1", salesId, name, amount, "TEST_PHONE_1",
+    new Date("2026-11-23T03:00:00Z"), "AKTIF", new Date("2026-11-23T03:00:00Z"), "m-" + deposits.rows.length
+  ]);
+  add("2026-11-16", "S1", "TEST_SALES_A", 1000000);
+  add("2026-11-18", "S1", "TEST_SALES_A", 500000);
+  add("2026-11-17", "S1", "TEST_SALES_A", 100000);
+  add("2026-11-16", "S3", "TEST_SALES_C", 1500000);
+  add("2026-11-19", "S3", "TEST_SALES_C", 500000);
+  add("2026-11-16", "S2", "TEST_SALES_B", 9000000);
+
+  const result = api.post("claimWeeklyRanking", {
+    date: "2026-11-21", outbound_message_id: "weekly-outbound-id"
+  }).report;
+  assert.equal(result.effective_days, 3);
+  assert.equal(result.outbound_message_id, "weekly-outbound-id");
+  assert.equal(result.ranking.length, 2);
+  assert.equal(result.ranking[0].sales_id, "S3");
+  assert.equal(result.ranking[0].total, 2000000);
+  assert.equal(result.ranking[0].achieved_days, 2);
+  assert.equal(result.team_target, 3000000);
+  assert.equal(result.team_total, 3600000);
+  const rankingLog = api.tables.get("Ranking_Log");
+  const rankingRow = rankingLog.rows[1];
+  rankingRow[rankingLog.rows[0].indexOf("status")] = "GAGAL";
+  rankingRow[rankingLog.rows[0].indexOf("updated_at")] = new Date("2026-11-20T00:00:00Z");
+  const retry = api.post("claimWeeklyRanking", {
+    date: "2026-11-21", outbound_message_id: "different-retry-id"
+  }).report;
+  assert.equal(retry.outbound_message_id, "weekly-outbound-id");
+  api.post("finishRanking", { report_key: result.report_key, success: true });
+  assert.equal(api.post("claimWeeklyRanking", { date: "2026-11-21" }).report, null);
+});
+
+test("weekly ranking defaults to Saturday 20:00 and schedule is configurable by supervisors", () => {
+  const api = makeApi();
+  assert.deepEqual(api.post("getWeeklyRankingConfig").config, { enabled: true, weekday: 6, time: "20:00" });
+  const changed = api.post("setWeeklyRankingConfig", {
+    actor_phone: "TEST_PHONE_3", message_id: "ranking-config-1",
+    config: { enabled: false, weekday: 5, time: "19:30" }
+  });
+  assert.deepEqual(changed.config, { enabled: false, weekday: 5, time: "19:30" });
+  assert.deepEqual(api.post("getWeeklyRankingConfig").config, changed.config);
+  assert.match(api.post("setWeeklyRankingConfig", {
+    actor_phone: "TEST_PHONE_3", message_id: "ranking-config-2",
+    config: { enabled: true, weekday: 7, time: "25:00" }
+  }).error, /Format ranking/);
+});
+
+test("period-end ranking catches up once and includes inactive sales with period deposits", () => {
+  const api = makeApi();
+  const period = api.tables.get("Periode");
+  period.rows[1][period.rows[0].indexOf("start_date")] = "2026-11-16";
+  period.rows[1][period.rows[0].indexOf("end_date")] = "2026-11-20";
+  period.rows[1][period.rows[0].indexOf("effective_days")] = 3;
+  api.tables.set("Pengaturan", makeSheet("Pengaturan", [
+    ["Parameter", "Nilai", "Keterangan"], ["HOLIDAY_DATES", "2026-11-17", ""]
+  ]));
+  const deposits = api.tables.get("Setoran");
+  const add = (date, salesId, name, amount) => deposits.rows.push([
+    "p-" + deposits.rows.length, date, "P1", salesId, name, amount, "TEST_PHONE_1",
+    new Date("2026-11-23T03:00:00Z"), "AKTIF", new Date("2026-11-23T03:00:00Z"), "pm-" + deposits.rows.length
+  ]);
+  add("2026-11-16", "S1", "TEST_SALES_A", 500000);
+  add("2026-11-17", "S1", "TEST_SALES_A", 500000);
+  add("2026-11-16", "S2", "TEST_SALES_B", 2000000);
+  add("2026-11-17", "S2", "TEST_SALES_B", 100000);
+
+  const result = api.post("claimNextPeriodRanking", { outbound_message_id: "period-outbound-id" }).report;
+  assert.equal(result.start_date, "2026-11-16");
+  assert.equal(result.end_date, "2026-11-20");
+  assert.equal(result.effective_days, 3);
+  assert.equal(result.outbound_message_id, "period-outbound-id");
+  assert.equal(result.active_sales, 1);
+  assert.equal(result.ranked_sales, 2);
+  assert.equal(result.ranking[0].sales_id, "S2");
+  assert.equal(result.ranking[0].target, 1500000);
+  assert.equal(result.ranking[0].achieved_days, 1);
+  assert.equal(result.ranking[0].missed_days, 2);
+  assert.equal(result.team_target, 3000000);
+  assert.equal(result.team_total, 3100000);
+  assert.equal(api.post("claimNextPeriodRanking").report, null);
+  api.post("finishRanking", { report_key: result.report_key, success: true });
+  assert.equal(api.post("claimNextPeriodRanking").report, null);
+});
