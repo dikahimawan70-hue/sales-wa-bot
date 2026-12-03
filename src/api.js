@@ -29,7 +29,7 @@ export async function callApi(action, extra = {}) {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ ...extra, action, secret }),
-      signal: AbortSignal.timeout(10_000)
+      signal: AbortSignal.timeout(30_000)
     });
   } catch (error) {
     if (error.name === "TimeoutError" || error.name === "AbortError") {
