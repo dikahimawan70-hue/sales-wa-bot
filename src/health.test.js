@@ -21,11 +21,30 @@ test("reports actual services and performance with English labels", () => {
   assert.match(report.text, /WhatsApp\s+: CONNECTED/);
   assert.match(report.text, /Google Sheets\s+: CONNECTED/);
   assert.match(report.text, /Uptime\s+: 2d 04h 01m/);
-  assert.match(report.text, /Memory\s+: 146 \/ 220 MB heap; 300 MB RSS \/ 500 MB/);
+  assert.match(report.text, /Memory\s+: 146 \/ 220 MB heap;\n\s+300 MB RSS \/ 500 MB/);
   assert.match(report.text, /CPU\s+: 12\.0%/);
   assert.match(report.text, /Pending Task\s+: N\/A/);
-  assert.match(report.text, /Handler Counts\s+: N\/A processed \/ N\/A ignored \/ N\/A failed/);
+  assert.match(report.text, /Handler Counts\s+: N\/A processed \/ N\/A\n\s+ignored \/ N\/A failed\n\s+since restart/);
   assert.match(report.text, /TINDAKAN DIPERLUKAN[\s\S]*Tidak ada tindakan khusus/);
+});
+
+test("aligns labels and wraps long values and recommendations for WhatsApp", () => {
+  const report = buildHealthCheck({
+    ...healthy,
+    sheetsChecksSucceeded: 123456789,
+    sheetsChecksFailed: 987654321,
+    errorStats: { ...healthy.errorStats, lastHour: 4 }
+  }).text;
+  const rows = report.split("\n");
+  const colonPositions = rows.filter((row) => /^(WhatsApp|Last Connected|Google Sheets|Sheets Checks|Reconnect Failures)\s*:/.test(row))
+    .map((row) => Array.from(row).indexOf(":"));
+  assert.equal(new Set(colonPositions).size, 1);
+  assert.ok(rows.every((row) => Array.from(row).length <= 42));
+  const actionStart = rows.indexOf("⚠️ TINDAKAN DIPERLUKAN");
+  const actionEnd = rows.indexOf("━━━━━━━━━━━━━━━━━━━━", actionStart + 1);
+  const actions = rows.slice(actionStart + 1, actionEnd).filter(Boolean);
+  assert.ok(actions.some((row) => row.startsWith("   ")));
+  assert.ok(actions.every((row) => Array.from(row).length <= 42));
 });
 
 test("critical services and incomplete monitoring cannot report healthy", () => {

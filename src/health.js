@@ -22,6 +22,39 @@ function formatDateTime(value) {
   }).format(new Date(value)) + " WIB";
 }
 
+const REPORT_LABEL_WIDTH = 19;
+const REPORT_LINE_WIDTH = 42;
+const REPORT_VALUE_INDENT = " ".repeat(REPORT_LABEL_WIDTH + 2);
+
+function wrapText(value, firstWidth, continuationWidth = firstWidth, indent = "") {
+  const lines = [];
+  let line = "";
+  for (const word of String(value).split(/\s+/)) {
+    const available = lines.length ? continuationWidth : firstWidth;
+    if (line && Array.from(line + " " + word).length <= available) {
+      line += " " + word;
+      continue;
+    }
+    if (line) lines.push((lines.length ? indent : "") + line);
+    line = "";
+    const chars = Array.from(word);
+    while (chars.length > (lines.length ? continuationWidth : firstWidth)) {
+      const take = lines.length ? continuationWidth : firstWidth;
+      lines.push((lines.length ? indent : "") + chars.splice(0, take).join(""));
+    }
+    line = chars.join("");
+  }
+  if (line) lines.push((lines.length ? indent : "") + line);
+  return lines;
+}
+
+function formatReportLine(label, value) {
+  const labelText = Array.from(label).join("").padEnd(REPORT_LABEL_WIDTH);
+  const valueWidth = REPORT_LINE_WIDTH - REPORT_LABEL_WIDTH - 2;
+  const values = wrapText(value, valueWidth, REPORT_LINE_WIDTH - REPORT_VALUE_INDENT.length, REPORT_VALUE_INDENT);
+  return labelText + ": " + values[0] + (values.length > 1 ? "\n" + values.slice(1).join("\n") : "");
+}
+
 function statusFor(input, checks) {
   if (["ERROR", "DISCONNECTED"].includes(input.socketStatus) ||
       ["ERROR", "DISCONNECTED"].includes(input.sheetsStatus)) return "CRITICAL";
@@ -58,8 +91,9 @@ export function buildHealthCheck(input) {
   if (Number.isFinite(input.memoryLimitBytes) && input.rssBytes / input.memoryLimitBytes >= 0.85) recommendations.push("Evaluasi penggunaan memory aplikasi.");
   if (input.schedulerStatus !== "RUNNING" || input.handlerStatus !== "NORMAL") recommendations.push("Periksa Scheduler dan Message Handler.");
   if (!recommendations.length) recommendations.push("Tidak ada tindakan khusus. Sistem berjalan normal.");
-  const actionLines = recommendations.slice(0, 5).map((line, i) => (i + 1) + ". " + line);
-  const line = (label, value) => label.padEnd(19) + ": " + value;
+  const actionLines = recommendations.slice(0, 5)
+    .flatMap((text, i) => wrapText((i + 1) + ". " + text, REPORT_LINE_WIDTH, REPORT_LINE_WIDTH - 3, "   "));
+  const line = formatReportLine;
   const text = [
     "🩺 SALES BOT SYSTEM MONITOR",
     "━━━━━━━━━━━━━━━━━━━━",
