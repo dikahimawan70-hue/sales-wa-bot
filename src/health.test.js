@@ -35,6 +35,7 @@ test("aligns labels and wraps long values and recommendations for WhatsApp", () 
     sheetsChecksFailed: 987654321,
     errorStats: { ...healthy.errorStats, lastHour: 4 }
   }).text;
+  assert.ok(report.startsWith("```\n") && report.endsWith("\n```"));
   const rows = report.split("\n");
   const colonPositions = rows.filter((row) => /^(WhatsApp|Last Connected|Google Sheets|Sheets Checks|Reconnect Failures)\s*:/.test(row))
     .map((row) => Array.from(row).indexOf(":"));

@@ -95,6 +95,7 @@ export function buildHealthCheck(input) {
     .flatMap((text, i) => wrapText((i + 1) + ". " + text, REPORT_LINE_WIDTH, REPORT_LINE_WIDTH - 3, "   "));
   const line = formatReportLine;
   const text = [
+    "```",
     "🩺 SALES BOT SYSTEM MONITOR",
     "━━━━━━━━━━━━━━━━━━━━",
     "",
@@ -162,7 +163,8 @@ export function buildHealthCheck(input) {
     "",
     "━━━━━━━━━━━━━━━━━━━━",
     "",
-    "⚠️ SYSTEM STATUS: " + health
+    "⚠️ SYSTEM STATUS: " + health,
+    "```"
   ].join("\n");
   return { status: health, text };
 }
