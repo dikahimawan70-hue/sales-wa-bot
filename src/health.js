@@ -23,7 +23,7 @@ function formatDateTime(value) {
 }
 
 const REPORT_LABEL_WIDTH = 19;
-const REPORT_LINE_WIDTH = 42;
+const REPORT_LINE_WIDTH = 48;
 const REPORT_VALUE_INDENT = " ".repeat(REPORT_LABEL_WIDTH + 2);
 
 function wrapText(value, firstWidth, continuationWidth = firstWidth, indent = "") {
