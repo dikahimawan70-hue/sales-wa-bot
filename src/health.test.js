@@ -2,39 +2,82 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { buildHealthCheck } from "./health.js";
 
-const normal = {
-  apiConnected: true, sheetsConnected: true, checks: [], operations: {
-    active_sales: 5, period: {
-      start_date: "2026-11-26", end_date: "2026-12-30",
-      daily_target: 500000, effective_days: 24
-    }
-  },
-  socketConnected: true, schedulerRunning: true, handlerOperational: true,
+const healthy = {
+  socketStatus: "CONNECTED", sheetsStatus: "CONNECTED", schedulerStatus: "RUNNING",
+  handlerStatus: "NORMAL", autoRecapStatus: "ACTIVE",
   reminderConfig: { enabled: true, start: "18:00", end: "22:00", interval_minutes: 60 },
-  uptimeSeconds: 100, rssBytes: 128 * 1024 * 1024, memoryLimitBytes: 500 * 1024 * 1024,
-  restartCount: 0, messageCount: 10, errorCount: 0, lastActivityAt: new Date("2026-12-02T06:12:00Z")
+  uptimeSeconds: 187296, memory: { heapUsedBytes: 146 * 1048576, heapTotalBytes: 220 * 1048576, rssBytes: 300 * 1048576 },
+  rssBytes: 300 * 1048576, memoryLimitBytes: 500 * 1048576, cpuPercent: 12,
+  restartCount: 2, lastRestartAt: new Date("2026-12-09T03:15:00Z"),
+  lastActivityAt: new Date("2026-12-09T10:31:00Z"), reconnectCount: 1,
+  reconnectStatus: "NORMAL", pendingTaskCount: null,
+  errorStats: { total: 0, lastHour: 0, last24Hours: 0, WHATSAPP: 0, GOOGLE_SHEETS: 0,
+    SCHEDULER: 0, MESSAGE_HANDLER: 0, TRANSACTION: 0, REMINDER: 0, AUTO_RECAP: 0 }
 };
 
-test("health check reports NORMAL only when live checks are healthy", () => {
-  const result = buildHealthCheck(normal);
-  assert.equal(result.status, "NORMAL");
-  assert.match(result.text, /WhatsApp.*CONNECTED/);
-  assert.match(result.text, /Google Sheets.*CONNECTED/);
-  assert.match(result.text, /Scheduler.*RUNNING/);
-  assert.match(result.text, /Tidak ada masalah/);
-  assert.equal(buildHealthCheck({ ...normal, checks: [{ name: "Pengaturan", status: "WARN", detail: "fallback" }] }).status, "ATTENTION");
+test("reports actual services and performance with English labels", () => {
+  const report = buildHealthCheck(healthy);
+  assert.equal(report.status, "HEALTHY");
+  assert.match(report.text, /WhatsApp\s+: CONNECTED/);
+  assert.match(report.text, /Google Sheets\s+: CONNECTED/);
+  assert.match(report.text, /Uptime\s+: 2d 04h 01m/);
+  assert.match(report.text, /Memory\s+: 146 \/ 220 MB heap; 300 MB RSS \/ 500 MB/);
+  assert.match(report.text, /CPU\s+: 12\.0%/);
+  assert.match(report.text, /Pending Task\s+: N\/A/);
+  assert.match(report.text, /Handler Counts\s+: N\/A processed \/ N\/A ignored \/ N\/A failed/);
+  assert.match(report.text, /TINDAKAN DIPERLUKAN[\s\S]*Tidak ada tindakan khusus/);
 });
 
-test("health check flags disconnected WhatsApp, failed Sheets, and stopped scheduler", () => {
-  const whatsapp = buildHealthCheck({ ...normal, socketConnected: false });
-  assert.equal(whatsapp.status, "ERROR");
-  assert.match(whatsapp.text, /WhatsApp disconnected/);
+test("critical services and incomplete monitoring cannot report healthy", () => {
+  assert.equal(buildHealthCheck({ ...healthy, socketStatus: "DISCONNECTED" }).status, "CRITICAL");
+  assert.equal(buildHealthCheck({ ...healthy, sheetsStatus: "ERROR" }).status, "CRITICAL");
+  assert.equal(buildHealthCheck({ ...healthy, schedulerStatus: "STOPPED" }).status, "ATTENTION");
+  assert.equal(buildHealthCheck({ ...healthy, sheetsStatus: "N/A" }).status, "WARNING");
+  assert.equal(buildHealthCheck({ ...healthy, socketStatus: "RECONNECTING" }).status, "WARNING");
+});
 
-  const sheets = buildHealthCheck({ ...normal, sheetsConnected: false });
-  assert.equal(sheets.status, "ERROR");
-  assert.match(sheets.text, /Google Sheets tidak dapat diperiksa/);
+test("recommends only actions relevant to current problems", () => {
+  const report = buildHealthCheck({
+    ...healthy, socketStatus: "RECONNECTING", errorStats: { ...healthy.errorStats, lastHour: 4 },
+    rssBytes: 480 * 1048576
+  });
+  assert.equal(report.status, "WARNING");
+  assert.match(report.text, /Periksa koneksi WhatsApp/);
+  assert.match(report.text, /kategori error/);
+  assert.match(report.text, /penggunaan memory/);
+  assert.doesNotMatch(report.text, /Google Sheets dan akses API/);
+});
 
-  const scheduler = buildHealthCheck({ ...normal, schedulerRunning: false });
-  assert.equal(scheduler.status, "ERROR");
-  assert.match(scheduler.text, /Scheduler berhenti/);
+test("persists sanitized categorized errors and calculates time windows", async () => {
+  const { mkdtemp, rm } = await import("node:fs/promises");
+  const os = await import("node:os");
+  const path = await import("node:path");
+  const dir = await mkdtemp(path.join(os.tmpdir(), "sales-bot-monitor-"));
+  process.env.MONITORING_LOG_DIR = dir;
+  try {
+    const store = await import("./monitoring-log.js?test=" + Date.now());
+    await store.recordMonitoringError({
+      category: "GOOGLE_SHEETS", source: "api", message: "request failed password=abc123 628123456789"
+    });
+    await store.recordMonitoringError({
+      category: "TRANSACTION", source: "handler", message: "transaction failed"
+    });
+    await store.recordMonitoringError({
+      category: "WHATSAPP", severity: "INFO", type: "RECOVERY",
+      source: "socket", message: "connection restored"
+    });
+    const stats = await store.summarizeMonitoringErrors();
+    assert.equal(stats.total, 2);
+    assert.equal(stats.GOOGLE_SHEETS, 1);
+    assert.equal(stats.TRANSACTION, 1);
+    assert.equal(stats.lastHour, 2);
+    assert.ok(stats.lastRecoveryAt);
+    assert.equal((await store.summarizeMonitoringErrors(Date.now() + 2 * 86400000)).last24Hours, 0);
+    const entries = await store.readMonitoringErrors();
+    assert.equal(entries.length, 3);
+    assert.doesNotMatch(entries[0].message, /abc123|628123456789/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+    delete process.env.MONITORING_LOG_DIR;
+  }
 });

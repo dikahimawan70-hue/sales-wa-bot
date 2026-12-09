@@ -13,6 +13,7 @@ import { helpFor } from "./help.js";
 import { formatCommandError } from "./errors.js";
 import { reminderDefaults, reminderPreviewTimes, validateReminderConfig } from "./reminder-config.js";
 import { buildHealthCheck } from "./health.js";
+import { recordMonitoringError, summarizeMonitoringErrors } from "./monitoring-log.js";
 
 const allowedGroupId = process.env.BOT_GROUP_ID;
 const require = createRequire(import.meta.url);
@@ -26,12 +27,38 @@ const memoryLimitBytes = memoryLimit
 let whatsappConnected = false;
 let schedulerRunning = false;
 let messagesProcessed = 0;
-let runtimeErrors = 0;
+let messagesIgnored = 0;
+let messageFailures = 0;
+let sheetsChecksSucceeded = 0;
+let sheetsChecksFailed = 0;
 let lastActivityAt = null;
+let reconnectTotal = 0;
+let reconnectFailures = 0;
+let lastConnectedAt = null;
+let lastDisconnectedAt = null;
+let lastDisconnectReason = null;
+let reconnecting = false;
+
+function errorCategory(message) {
+  const value = String(message || "").toLowerCase();
+  if (/whatsapp|reconnect|sesi/.test(value)) return "WHATSAPP";
+  if (/reminder|pengingat/.test(value)) return "REMINDER";
+  if (/sheets|spreadsheet|api gagal/.test(value)) return "GOOGLE_SHEETS";
+  if (/ranking/.test(value)) return "SCHEDULER";
+  if (/rekap/.test(value)) return "AUTO_RECAP";
+  if (/setoran|transaksi|transaction/.test(value)) return "TRANSACTION";
+  if (/terjadwal|scheduler/.test(value)) return "SCHEDULER";
+  if (/perintah|handler/.test(value)) return "MESSAGE_HANDLER";
+  return "SYSTEM";
+}
 
 function logError(...args) {
-  runtimeErrors++;
-  console.error(...args);
+  const message = args.map((part) => typeof part === "string" ? part : "").join(" ").trim() || "Operational error";
+  const category = errorCategory(message);
+  void recordMonitoringError({ category, source: category, message });
+  const safeMessage = message.replace(/\b(token|password|secret|api[_ -]?key)\s*[:=]\s*\S+/gi, "$1=[redacted]")
+    .replace(/\b\d{7,}\b/g, "[number]").slice(0, 240);
+  console.error("[monitor:" + category + "] " + safeMessage);
 }
 const processedMessages = new Set();
 const completedSlots = new Set();
@@ -387,16 +414,32 @@ async function recoverPendingTransaction(sock) {
   }
 }
 
-async function getPm2RestartCount() {
-  if (!process.env.pm_id) return null;
+async function getPm2Runtime() {
+  if (!process.env.pm_id) return {};
   try {
     const { stdout } = await execFileAsync("pm2", ["jlist"], { timeout: 1500, maxBuffer: 1024 * 1024 });
     const apps = JSON.parse(stdout);
     const current = apps.find((app) => String(app.pm2_env?.pm_id) === String(process.env.pm_id));
-    return Number.isInteger(current?.pm2_env?.restart_time) ? current.pm2_env.restart_time : null;
+    return {
+      restartCount: Number.isInteger(current?.pm2_env?.restart_time) ? current.pm2_env.restart_time : null,
+      lastRestartAt: Number.isFinite(current?.pm2_env?.pm_uptime) ? new Date(current.pm2_env.pm_uptime) : null
+    };
   } catch {
-    return null;
+    return {};
   }
+}
+
+function getNextReminder(config) {
+  try {
+    if (!config?.enabled) return "N/A";
+    const times = reminderPreviewTimes(config);
+    if (!times.length) return "N/A";
+    const clock = new Intl.DateTimeFormat("en-GB", {
+      timeZone: "Asia/Jakarta", hour: "2-digit", minute: "2-digit", hourCycle: "h23"
+    }).format(new Date());
+    const next = times.find((time) => time > clock);
+    return (next ? "Today " + next : "Next day " + times[0]) + " WIB";
+  } catch { return "N/A"; }
 }
 
 async function handleCommand({ sock, message, text, user, senderPhone }) {
@@ -413,22 +456,47 @@ async function handleCommand({ sock, message, text, user, senderPhone }) {
   if (lower === "cek sistem" && user.role === "SUPERVISOR") {
     let result = null;
     let apiConnected = true;
+    let sheetsResponseMs = null;
+    const checkStartedAt = Date.now();
     try {
       result = await callApi("getSystemCheck", { actor_phone: senderPhone, defaults: defaultReminderConfig });
+      sheetsResponseMs = Date.now() - checkStartedAt;
     } catch (error) {
       apiConnected = false;
+      sheetsResponseMs = Date.now() - checkStartedAt;
       logError("Health check API gagal:", error.message);
     }
     const checks = result?.checks || [];
     const sheetChecks = checks.filter((check) => ["Sales", "Setoran", "Periode"].includes(check.name));
-    const sheetsConnected = apiConnected && sheetChecks.some((check) => check.status === "OK");
+    const sheetsStatus = !apiConnected ? "ERROR" : sheetChecks.length
+      ? (sheetChecks.some((check) => check.status === "OK") ? "CONNECTED" : "ERROR") : "N/A";
+    if (sheetsStatus === "CONNECTED") sheetsChecksSucceeded++;
+    else if (sheetsStatus === "ERROR") sheetsChecksFailed++;
+    const runtime = await getPm2Runtime();
+    const memory = process.memoryUsage();
+    const cpu = process.cpuUsage();
+    const cpuPercent = ((cpu.user + cpu.system) / (process.uptime() * 1_000_000)) * 100;
+    let errorStats;
+    try { errorStats = await summarizeMonitoringErrors(); } catch { errorStats = {}; }
     const report = buildHealthCheck({
-      apiConnected, sheetsConnected, checks, operations: result?.operations,
-      socketConnected: whatsappConnected, schedulerRunning,
-      handlerOperational: true, reminderConfig: result?.operations?.reminder || null,
-      uptimeSeconds: process.uptime(), rssBytes: process.memoryUsage().rss,
-      memoryLimitBytes, restartCount: await getPm2RestartCount(),
-      messageCount: messagesProcessed, errorCount: runtimeErrors, lastActivityAt
+      socketStatus: whatsappConnected ? "CONNECTED" : reconnecting ? "RECONNECTING" : "DISCONNECTED",
+      sheetsStatus, schedulerStatus: schedulerRunning ? "RUNNING" : "STOPPED",
+      handlerStatus: errorStats.MESSAGE_HANDLER_LAST_HOUR ? "ATTENTION" : "NORMAL",
+      autoRecapStatus: schedulerRunning ? "ACTIVE" : "INACTIVE",
+      checks, operations: result?.operations, reminderConfig: result?.operations?.reminder || activeReminderConfig,
+      messageIgnored: messagesIgnored, messageFailures,
+      sheetsChecksSucceeded, sheetsChecksFailed,
+      nextReminder: getNextReminder(result?.operations?.reminder || activeReminderConfig),
+      sheetsResponseMs, uptimeSeconds: process.uptime(), rssBytes: memory.rss, memory,
+      memoryLimitBytes, cpuPercent, restartCount: runtime.restartCount, lastRestartAt: runtime.lastRestartAt,
+      messageCount: messagesProcessed, errorStats, lastActivityAt,
+      reconnectCount: reconnectTotal, reconnectFailures,
+      reconnectStatus: whatsappConnected ? "NORMAL" : reconnecting ? "RECONNECTING" : "NOT CONNECTED",
+      lastConnectedAt: lastConnectedAt || errorStats.lastConnectedAt,
+      lastDisconnectedAt: lastDisconnectedAt || errorStats.lastWhatsAppError?.timestamp,
+      disconnectReason: lastDisconnectReason || errorStats.lastWhatsAppError?.message,
+      lastRecoveryAt: errorStats.lastRecoveryAt,
+      restartReason: "Unknown", pendingTaskCount: null
     });
     await reply(report.text);
     return;
@@ -716,6 +784,10 @@ async function sendClaimedDailyReport(sock, date, report) {
       date, signature: report.signature, success: true,
       whatsapp_message_id: sent?.key?.id || ""
     });
+    void recordMonitoringError({
+      category: "AUTO_RECAP", severity: "INFO", type: "SUCCESS",
+      source: "Daily report", message: "Automatic recap sent"
+    });
   } catch (error) {
     try {
       await callApi("finishDailyReport", { date, signature: report.signature, success: false });
@@ -790,6 +862,10 @@ async function runScheduledTasks(sock) {
         await callApi("recordReminder", {
           date, time: dueSlot.clock, sales_ids: reminderSales.map((sales) => sales.sales_id),
           whatsapp_message_id: sent?.key?.id || ""
+        });
+        void recordMonitoringError({
+          category: "REMINDER", severity: "INFO", type: "SUCCESS",
+          source: "Scheduled reminder", message: "Reminder sent"
         });
       }
       if (!result.pending) completedSlots.add(dueSlot.slot);
@@ -885,6 +961,18 @@ async function startBot() {
     }
     if (connection === "open") {
       whatsappConnected = true;
+      reconnecting = false;
+      lastConnectedAt = new Date();
+      void recordMonitoringError({
+        category: "WHATSAPP", severity: "INFO", type: "CONNECTED",
+        source: "Baileys connection.update", message: "WhatsApp connected"
+      });
+      if (lastDisconnectedAt) {
+        void recordMonitoringError({
+          category: "WHATSAPP", severity: "INFO", type: "RECOVERY",
+          source: "Baileys connection.update", message: "WhatsApp connection restored"
+        });
+      }
       reconnectAttempts = 0;
       clearTimeout(reconnectTimer);
       console.log("WhatsApp bot terhubung.");
@@ -902,6 +990,9 @@ async function startBot() {
       if (activeSocket !== sock) return;
       activeSocket = undefined;
       whatsappConnected = false;
+      lastDisconnectedAt = new Date();
+      reconnectFailures++;
+      reconnecting = true;
       schedulerRunning = false;
       clearInterval(scheduler);
       clearTimeout(schedulerStart);
@@ -914,15 +1005,22 @@ async function startBot() {
         reason: disconnectError?.data?.reason || boom.data?.reason
       });
       const statusCode = boom.output?.statusCode;
+      lastDisconnectReason = statusCode ? "WhatsApp disconnect code " + statusCode : "Unknown";
+      void recordMonitoringError({
+        category: "WHATSAPP", source: "Baileys connection.update",
+        message: lastDisconnectReason + "; " + (disconnectError?.message || "Connection closed")
+      });
       if (statusCode !== DisconnectReason.loggedOut && !reconnectTimer) {
         const delay = Math.min(3000 * 2 ** reconnectAttempts, 300_000);
         reconnectAttempts += 1;
+        reconnectTotal++;
         console.warn("Mencoba menyambungkan ulang dalam " + Math.ceil(delay / 1000) + " detik.");
         reconnectTimer = setTimeout(() => {
           reconnectTimer = undefined;
           startBot().catch((error) => logError("Reconnect gagal:", error.message));
         }, delay);
       } else {
+        reconnecting = false;
         logError("Sesi WhatsApp logout; pairing ulang diperlukan.");
       }
     }
@@ -932,7 +1030,7 @@ async function startBot() {
     if (type !== "notify") return;
     for (const message of messages) {
       try {
-        if (!message?.message || message.key.fromMe) continue;
+        if (!message?.message || message.key.fromMe) { messagesIgnored++; continue; }
         lastActivityAt = new Date();
         const text = getMessageText(message);
         const remoteJid = message.key.remoteJid;
@@ -951,12 +1049,13 @@ async function startBot() {
           }
           continue;
         }
-        if (remoteJid !== allowedGroupId || !text || !isKnownCommand(text)) continue;
+        if (remoteJid !== allowedGroupId || !text || !isKnownCommand(text)) { messagesIgnored++; continue; }
         const messageId = message.key.id;
-        if (messageId && processedMessages.has(messageId)) continue;
+        if (messageId && processedMessages.has(messageId)) { messagesIgnored++; continue; }
 
         const senderPhone = await resolveSenderPhone(sock, message);
         if (!senderPhone) {
+          messagesIgnored++;
           await sock.sendMessage(allowedGroupId, {
             text: "❌ Nomor pengirim tidak dapat dikenali. Pastikan Anda memakai akun terdaftar, lalu coba lagi. Jika tetap terjadi, hubungi supervisor."
           });
@@ -964,6 +1063,7 @@ async function startBot() {
         }
         const user = await findActiveUser(senderPhone);
         if (!user) {
+          messagesIgnored++;
           await sock.sendMessage(allowedGroupId, {
             text: "❌ Nomor Anda belum terdaftar atau sedang nonaktif. Hubungi supervisor untuk memeriksa akses pada daftar Sales."
           });
@@ -976,7 +1076,7 @@ async function startBot() {
           if (processedMessages.size > 5000) processedMessages.delete(processedMessages.values().next().value);
         }
       } catch (error) {
-        runtimeErrors++;
+        messageFailures++;
         const replyText = formatCommandError(error);
         logError("Perintah gagal diproses:", replyText);
         try {
@@ -991,6 +1091,11 @@ async function startBot() {
     connectionStarting = false;
   }
 }
+
+void recordMonitoringError({
+  category: "SYSTEM", severity: "INFO", type: "BASELINE",
+  source: "Monitoring", message: "Error monitoring started"
+});
 
 startBot().catch((error) => {
   logError("Bot gagal dijalankan:", error.message);
