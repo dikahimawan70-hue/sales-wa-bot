@@ -14,6 +14,7 @@ import { formatCommandError } from "./errors.js";
 import { reminderDefaults, reminderPreviewTimes, validateReminderConfig } from "./reminder-config.js";
 import { buildHealthCheck } from "./health.js";
 import { recordMonitoringError, summarizeMonitoringErrors } from "./monitoring-log.js";
+import { canRunInChat, isCommandChat, isPrivateWhatsAppChat } from "./message-routing.js";
 
 const allowedGroupId = process.env.BOT_GROUP_ID;
 const require = createRequire(import.meta.url);
@@ -1034,38 +1035,42 @@ async function startBot() {
         lastActivityAt = new Date();
         const text = getMessageText(message);
         const remoteJid = message.key.remoteJid;
-        if (remoteJid?.endsWith("@g.us") && text.toLowerCase().trim() === "info grup") {
+        const isPrivateChat = isPrivateWhatsAppChat(remoteJid);
+        if ((remoteJid?.endsWith("@g.us") || isPrivateChat) && text.toLowerCase().trim() === "info grup") {
           try {
             const senderPhone = await resolveSenderPhone(sock, message);
             if (!senderPhone) continue;
             const user = await findActiveUser(senderPhone);
             if (!user || user.role !== "SUPERVISOR") continue;
-            const metadata = await sock.groupMetadata(remoteJid);
-            await sock.sendMessage(senderPhone + "@s.whatsapp.net", {
-              text: "ℹ️ Info grup\nNama: " + (metadata.subject || "(tanpa nama)") + "\nID: " + remoteJid
+            const groupJid = isPrivateChat ? allowedGroupId : remoteJid;
+            const metadata = await sock.groupMetadata(groupJid);
+            await sock.sendMessage(isPrivateChat ? remoteJid : senderPhone + "@s.whatsapp.net", {
+              text: "ℹ️ Info grup\nNama: " + (metadata.subject || "(tanpa nama)") + "\nID: " + groupJid
             });
           } catch {
             console.warn("Permintaan INFO GRUP gagal diproses.");
           }
           continue;
         }
-        if (remoteJid !== allowedGroupId || !text || !isKnownCommand(text)) { messagesIgnored++; continue; }
+        if (!isCommandChat(remoteJid, allowedGroupId) || !text || !isKnownCommand(text)) { messagesIgnored++; continue; }
         const messageId = message.key.id;
         if (messageId && processedMessages.has(messageId)) { messagesIgnored++; continue; }
 
         const senderPhone = await resolveSenderPhone(sock, message);
         if (!senderPhone) {
           messagesIgnored++;
-          await sock.sendMessage(allowedGroupId, {
+          await sock.sendMessage(isPrivateChat ? remoteJid : allowedGroupId, {
             text: "❌ Nomor pengirim tidak dapat dikenali. Pastikan Anda memakai akun terdaftar, lalu coba lagi. Jika tetap terjadi, hubungi supervisor."
           });
           continue;
         }
         const user = await findActiveUser(senderPhone);
-        if (!user) {
+        if (!user || !canRunInChat(remoteJid, allowedGroupId, user.role)) {
           messagesIgnored++;
-          await sock.sendMessage(allowedGroupId, {
-            text: "❌ Nomor Anda belum terdaftar atau sedang nonaktif. Hubungi supervisor untuk memeriksa akses pada daftar Sales."
+          await sock.sendMessage(isPrivateChat ? remoteJid : allowedGroupId, {
+            text: isPrivateChat
+              ? "❌ Chat pribadi hanya menerima perintah dari supervisor terdaftar."
+              : "❌ Nomor Anda belum terdaftar atau sedang nonaktif. Hubungi supervisor untuk memeriksa akses pada daftar Sales."
           });
         } else {
           await handleCommand({ sock, message, text, user, senderPhone });
@@ -1080,7 +1085,7 @@ async function startBot() {
         const replyText = formatCommandError(error);
         logError("Perintah gagal diproses:", replyText);
         try {
-          await sock.sendMessage(allowedGroupId, { text: replyText });
+          await sock.sendMessage(message.key.remoteJid, { text: replyText });
         } catch {
           logError("Balasan error gagal dikirim karena koneksi WhatsApp bermasalah.");
         }
