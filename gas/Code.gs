@@ -43,6 +43,12 @@ function dispatch(body) {
     return { success: false, error: error };
   }
   switch (body.action) {
+    case "listDuty": return listDuty(body);
+    case "confirmDuty": return confirmDuty(body);
+    case "changeDuty": return changeDuty(body);
+    case "stopDuty": return stopDuty(body);
+    case "tickDuty": return tickDuty(body);
+    case "finishDuty": return finishDuty(body);
     case "lookupUser": return lookupUser(body.nomor_wa);
     case "getActiveSales": return getActiveSalesAction(body);
     case "getSalesDirectory": return getSalesDirectoryAction(body);

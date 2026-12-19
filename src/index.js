@@ -16,6 +16,8 @@ import { buildHealthCheck } from "./health.js";
 import { recordMonitoringError, summarizeMonitoringErrors } from "./monitoring-log.js";
 import { canRunInChat, isCommandChat, isPrivateWhatsAppChat } from "./message-routing.js";
 
+const dutySelections = new Map();
+
 const allowedGroupId = process.env.BOT_GROUP_ID;
 const require = createRequire(import.meta.url);
 const execFileAsync = promisify(execFile);
@@ -448,6 +450,43 @@ async function handleCommand({ sock, message, text, user, senderPhone }) {
   const lower = text.toLowerCase().trim();
   const requestId = message.key.id;
 
+  if (lower === "hadir") {
+    const r = await callApi("confirmDuty", {actor_phone: senderPhone, message_id: requestId});
+    if (r.confirmed) await reply("✅ OK Terima kasih!");
+    return;
+  }
+  if (["jadwal piket", "ubah giliran piket", "stop pengingat"].includes(lower) || /^(pilih piket|konfirmasi piket)\b/i.test(text)) {
+    if (user.role !== "SUPERVISOR") return;
+    const actor_phone = senderPhone;
+    if (lower === "stop pengingat") {
+      await callApi("stopDuty", {actor_phone, message_id: requestId});
+      await reply("⏹️ Pengingat piket hari ini dihentikan.");
+    } else if (lower === "jadwal piket" || lower === "ubah giliran piket") {
+      const r = await callApi("listDuty", {actor_phone});
+      await reply("📅 JADWAL PIKET LOADING\n" + r.days.map((d,i)=> (i+1)+". "+d.date+" : "+d.name).join("\n") + "\nMinggu : LIBUR" + (lower === "ubah giliran piket" ? "\nPilih piket <nomor> untuk memilih tanggal." : ""));
+      if (lower === "ubah giliran piket") dutySelections.set(senderPhone, {days:r.days, expires:Date.now()+600000});
+    } else {
+      const state = dutySelections.get(senderPhone);
+      if (!state || state.expires < Date.now()) { await reply("Mulai dengan Ubah giliran piket."); return; }
+      if (lower.startsWith("pilih piket")) {
+        const n = Number(lower.replace(/^pilih piket\s*/, ""));
+        if (!state.date) {
+          if (!state.days[n-1]) { await reply("Nomor tanggal tidak valid."); return; }
+          const r = await callApi("listDuty", {actor_phone});
+          state.date = state.days[n-1].date; state.people = r.people;
+          await reply(r.people.map((p,i)=>(i+1)+". "+p.name).join("\n")+"\nPilih piket <nomor> untuk pengganti.");
+        } else {
+          if (!state.people[n-1]) { await reply("Nomor petugas tidak valid."); return; }
+          state.person = state.people[n-1];
+          await reply("Ganti "+state.date+" menjadi "+state.person.name+"? Balas Konfirmasi piket.");
+        }
+      } else if (state.date && state.person) {
+        await callApi("changeDuty", {actor_phone, date:state.date, sales_id:state.person.id, message_id:requestId});
+        dutySelections.delete(senderPhone); await reply("✅ Giliran piket tersimpan.");
+      }
+    }
+    return;
+  }
   if (lower === "help" || lower === "/help") {
     const help = helpFor(user.role);
     if (help) await reply(help);
@@ -849,6 +888,22 @@ async function runScheduledTasks(sock) {
   } catch (error) {
     logError("Ranking akhir periode gagal diproses:", error.message);
   }
+  try {
+    const id = generateMessageID();
+    const result = await callApi("tickDuty", {outbound_message_id:id});
+    for (const job of result.jobs || []) {
+      let success = false;
+      try {
+        const text = job.kind === "followup"
+          ? "⚠️ PIKET BELUM DIKONFIRMASI\n\n"+job.name.toUpperCase()+"\n\nBalas HADIR untuk konfirmasi piket."
+          : "📦 PIKET LOADING HARI INI\n\n"+job.name.toUpperCase()+"\n\nBalas HADIR untuk konfirmasi piket.";
+        await sock.sendMessage(allowedGroupId, {text}, {messageId:job.message_id || id});
+        success = true;
+      } catch { logError("Pengingat piket gagal dikirim."); }
+      try { await callApi("finishDuty", {date:job.date,slot:job.slot,success}); }
+      catch { logError("Status pengingat piket belum tercatat."); }
+    }
+  } catch { logError("Pemeriksaan piket gagal."); }
   const [dueSlot] = activeReminderConfig.enabled ? dueReminderSlots(date, clock, activeReminderConfig) : [];
   if (dueSlot) {
     let reminderSales = [];
