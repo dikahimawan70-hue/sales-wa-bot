@@ -69,3 +69,16 @@ test("perintah perubahan dan stop memerlukan supervisor",()=>{
   c.stopDuty({actor_phone:"super",message_id:"x"});
   assert.equal(c.tickDuty({outbound_message_id:"a"}).jobs.length,0);
 });
+
+test("anchor dari sel tanggal Sheets tetap dibaca sebagai tanggal Jakarta",()=>{
+  const c=vm.createContext({Utilities:{formatDate:(date,zone)=>{
+    const p=Object.fromEntries(new Intl.DateTimeFormat("en-CA",{
+      timeZone:zone,year:"numeric",month:"2-digit",day:"2-digit"
+    }).formatToParts(date).map(x=>[x.type,x.value]));
+    return p.year+"-"+p.month+"-"+p.day;
+  }}});
+  vm.runInContext(readFileSync(new URL("../gas/Code.gs",import.meta.url),"utf8")+"\n"+
+    readFileSync(new URL("../gas/LoadingDuty.gs",import.meta.url),"utf8"),c);
+  vm.runInContext('readSetting=()=>new Date("2026-12-13T17:00:00Z")',c);
+  assert.equal(c.dutyAnchor("2026-12-19"),"2026-12-14");
+});

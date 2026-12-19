@@ -31,6 +31,7 @@ function dutyAnchor(today) {
     anchor=addDays(today,-((dutyDay(today)+6)%7));
     writeSetting("LOADING_DUTY_ANCHOR",anchor,"Senin awal rotasi piket loading, Satria");
   }
+  anchor=rowDate(anchor);
   validDate(anchor);
   if(dutyDay(anchor)!==1) throw new Error("Anchor piket harus hari Senin.");
   return anchor;
