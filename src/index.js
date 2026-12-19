@@ -445,10 +445,39 @@ function getNextReminder(config) {
   } catch { return "N/A"; }
 }
 
+async function deliverDutyJob(sock, job) {
+  const text = job.kind === "followup"
+    ? "⚠️ PIKET BELUM DIKONFIRMASI\n\n"+job.name.toUpperCase()+"\n\nBalas HADIR untuk konfirmasi piket."
+    : "📦 PIKET LOADING HARI INI\n\n"+job.name.toUpperCase()+"\n\n"+
+      (job.kind === "replacement" ? job.old_name+" tidak hadir.\n" : "")+
+      "Balas HADIR untuk konfirmasi piket.";
+  let success=false;
+  try {
+    await sock.sendMessage(allowedGroupId,{text},{messageId:job.message_id});
+    success=true;
+  } catch { logError("Pengingat piket gagal dikirim."); }
+  try { await callApi("finishDuty",{date:job.date,slot:job.slot,success,message_id:job.message_id}); }
+  catch { logError("Status pengingat piket belum tercatat."); }
+}
+
 async function handleCommand({ sock, message, text, user, senderPhone }) {
   const reply = (body) => sock.sendMessage(message.key.remoteJid, { text: body });
   const lower = text.toLowerCase().trim();
   const requestId = message.key.id;
+
+  if (lower === "tidak hadir") {
+    if (user.role !== "SUPERVISOR") { await reply("Perintah ini khusus supervisor."); return; }
+    const quoted = message.message?.extendedTextMessage?.contextInfo?.stanzaId;
+    if (message.key.remoteJid !== allowedGroupId || !quoted) {
+      await reply("Balas pesan pengingat piket aktif di grup dengan TIDAK HADIR."); return;
+    }
+    const result = await callApi("absentDuty", {actor_phone:senderPhone,message_id:requestId,
+      quoted_id:quoted,outbound_message_id:generateMessageID()});
+    if (result.replay) return;
+    if (result.job) await deliverDutyJob(sock,result.job);
+    else await reply("✅ Penggantian piket tersimpan. Konfirmasi pengganti mengikuti jadwal berikutnya.");
+    return;
+  }
 
   if (lower === "hadir") {
     const r = await callApi("confirmDuty", {actor_phone: senderPhone, message_id: requestId});
@@ -892,16 +921,7 @@ async function runScheduledTasks(sock) {
     const id = generateMessageID();
     const result = await callApi("tickDuty", {outbound_message_id:id});
     for (const job of result.jobs || []) {
-      let success = false;
-      try {
-        const text = job.kind === "followup"
-          ? "⚠️ PIKET BELUM DIKONFIRMASI\n\n"+job.name.toUpperCase()+"\n\nBalas HADIR untuk konfirmasi piket."
-          : "📦 PIKET LOADING HARI INI\n\n"+job.name.toUpperCase()+"\n\nBalas HADIR untuk konfirmasi piket.";
-        await sock.sendMessage(allowedGroupId, {text}, {messageId:job.message_id || id});
-        success = true;
-      } catch { logError("Pengingat piket gagal dikirim."); }
-      try { await callApi("finishDuty", {date:job.date,slot:job.slot,success}); }
-      catch { logError("Status pengingat piket belum tercatat."); }
+      await deliverDutyJob(sock,{...job,message_id:job.message_id || id});
     }
   } catch { logError("Pemeriksaan piket gagal."); }
   const [dueSlot] = activeReminderConfig.enabled ? dueReminderSlots(date, clock, activeReminderConfig) : [];

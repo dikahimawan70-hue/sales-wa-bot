@@ -142,6 +142,110 @@ test("piket memakai tanggal Sheets, otorisasi, dan riwayat nyata dalam simulasi"
   assert.equal(JSON.parse(row[headers.indexOf("changes")]).length, 2);
 });
 
+function makeDutyApi() {
+  const api = makeApi();
+  const names = ["Satria", "Masruri", "Marlinto", "Yayan"];
+  api.tables.get("User").rows.splice(1, 10,
+    ...names.map((name, i) => [String(1001 + i), name, "SALES", "S" + (i + 1), "AKTIF"]),
+    ["1005", "Supervisor", "SUPERVISOR", "", "AKTIF"]);
+  api.tables.get("Sales").rows.splice(0, 10, ["id", "nama", "status"],
+    ...names.map((name, i) => ["S" + (i + 1), name, "AKTIF"]));
+  const format = api.context.Utilities.formatDate;
+  api.context.Utilities.formatDate = (date, zone, pattern) =>
+    pattern === "HH:mm" ? "14:15" : format(date, zone, pattern);
+  return api;
+}
+
+test("TIDAK HADIR menukar antrean, menjaga riwayat dan menolak pengirim lain", () => {
+  const api = makeDutyApi();
+  const schedule = () => api.post("listDuty", { actor_phone: "1005" }).days;
+  assert.deepEqual(schedule().slice(0, 4).map(d => d.name), ["Satria", "Masruri", "Marlinto", "Yayan"]);
+  const reminder = api.post("tickDuty", { outbound_message_id: "reminder-a" }).jobs[0];
+  api.post("finishDuty", { date: api.today, slot: reminder.slot, message_id: "reminder-a", success: true });
+  const command = { actor_phone: "1005", message_id: "absent-1", quoted_id: "reminder-a", outbound_message_id: "reminder-b" };
+  assert.equal(api.post("absentDuty", { ...command, actor_phone: "1001" }).success, false);
+  assert.equal(api.post("absentDuty", { ...command, quoted_id: "wrong" }).success, false);
+  const result = api.post("absentDuty", command);
+  assert.equal(result.success, true, JSON.stringify(result));
+  assert.equal(result.job.name, "Masruri");
+  assert.equal(result.job.message_id, "reminder-b");
+  api.post("finishDuty", { date: api.today, slot: result.job.slot, message_id: "reminder-a", success: true });
+  api.post("finishDuty", { date: api.today, slot: result.job.slot, message_id: "reminder-b", success: true });
+  assert.equal(schedule()[0].status, "REMINDED");
+  const format = api.context.Utilities.formatDate;
+  api.context.Utilities.formatDate = (date, zone, pattern) => pattern === "HH:mm" ? "14:30" : format(date, zone, pattern);
+  assert.equal(api.post("tickDuty", { outbound_message_id: "next" }).jobs[0].name, "Masruri");
+  assert.equal(api.post("absentDuty", command).replay, true);
+  assert.equal(api.post("absentDuty", { ...command, message_id: "absent-2" }).success, false);
+  assert.deepEqual(schedule().slice(0, 4).map(d => d.name), ["Masruri", "Satria", "Marlinto", "Yayan"]);
+  assert.equal(api.post("confirmDuty", { actor_phone: "1001", message_id: "hadir-a" }).confirmed, false);
+  assert.equal(api.post("confirmDuty", { actor_phone: "1002", message_id: "hadir-b" }).confirmed, true);
+  const [headers, row] = api.tables.get("Loading_Duty").rows;
+  const event = JSON.parse(row[headers.indexOf("changes")]).find(c => c.type === "TIDAK_HADIR");
+  assert.equal(event.status, "TIDAK HADIR");
+  assert.equal(event.old_id, "S1");
+  assert.equal(event.new_id, "S2");
+  assert.equal(event.moved_to, "2026-11-24");
+  assert.equal(api.post("tickDuty", { outbound_message_id: "again" }).jobs.length, 0);
+});
+
+test("penggantian melewati Minggu dan petugas nonaktif", () => {
+  const api = makeDutyApi();
+  const BaseDate = api.context.Date;
+  api.context.Date = class extends BaseDate {
+    constructor(...args) { super(...(args.length ? args : ["2026-11-28T07:15:00Z"])); }
+  };
+  const days = api.post("listDuty", { actor_phone: "1005" }).days;
+  assert.equal(days[0].date, "2026-11-28");
+  const next = days[1].name;
+  api.tables.get("Sales").rows.find(r => r[1] === next)[2] = "NONAKTIF";
+  const reminder = api.post("tickDuty", { outbound_message_id: "sat" }).jobs[0];
+  const result = api.post("absentDuty", { actor_phone: "1005", message_id: "sat-absent", quoted_id: "sat", outbound_message_id: "sat-new" });
+  assert.equal(result.success, true, JSON.stringify(result));
+  assert.notEqual(result.job.name, next);
+  const updated = api.post("listDuty", { actor_phone: "1005" }).days;
+  assert.equal(updated[1].date, "2026-11-30");
+  assert.equal(updated[1].name, days[0].name);
+  assert.notEqual(updated[0].name, updated[1].name);
+  assert.ok(reminder);
+});
+
+test("penggantian setelah 17:00 menunggu susulan dan riwayat bertahan setelah restart", () => {
+  const api = makeDutyApi();
+  let clock = "14:15";
+  const format = api.context.Utilities.formatDate;
+  api.context.Utilities.formatDate = (date, zone, pattern) => pattern === "HH:mm" ? clock : format(date, zone, pattern);
+  api.post("listDuty", { actor_phone: "1005" });
+  const job = api.post("tickDuty", { outbound_message_id: "first" }).jobs[0];
+  api.post("finishDuty", { date: api.today, slot: job.slot, message_id: "first", success: true });
+  clock = "17:01";
+  assert.equal(api.post("tickDuty", { outbound_message_id: "late" }).jobs.length, 0);
+  const result = api.post("absentDuty", { actor_phone: "1005", message_id: "absent", quoted_id: "first", outbound_message_id: "new" });
+  assert.equal(result.success, true, JSON.stringify(result));
+  assert.equal(result.job, null);
+  const fresh = { Date: api.context.Date, Utilities: api.context.Utilities, SpreadsheetApp: api.context.SpreadsheetApp,
+    LockService: api.context.LockService, PropertiesService: api.context.PropertiesService };
+  vm.runInNewContext(source, fresh);
+  const days = fresh.dispatch({ action: "listDuty", actor_phone: "1005" }).days;
+  assert.equal(days[0].name, "Masruri");
+  assert.equal(days[0].status, "PENDING_CONFIRMATION");
+  assert.equal(days[1].name, "Satria");
+  assert.equal(fresh.dispatch({ action: "absentDuty", actor_phone: "1005", message_id: "absent", quoted_id: "first", outbound_message_id: "new" }).replay, true);
+});
+
+test("antrean pengganti mempertahankan perubahan manual berikutnya", () => {
+  const api = makeDutyApi();
+  const days = api.post("listDuty", { actor_phone: "1005" }).days;
+  assert.equal(api.post("changeDuty", { actor_phone: "1005", date: days[2].date, sales_id: "S4", message_id: "manual" }).success, true);
+  api.post("tickDuty", { outbound_message_id: "original" });
+  const result = api.post("absentDuty", { actor_phone: "1005", message_id: "absent", quoted_id: "original", outbound_message_id: "replacement" });
+  assert.equal(result.success, true, JSON.stringify(result));
+  const updated = api.post("listDuty", { actor_phone: "1005" }).days;
+  assert.equal(updated[1].name, "Satria");
+  assert.equal(updated[2].name, "Yayan");
+  assert.equal(updated[3].name, "Marlinto");
+});
+
 test("manual dispatch without a POST payload reports how to run it", () => {
   const api = makeApi();
   const result = api.dispatch(undefined);

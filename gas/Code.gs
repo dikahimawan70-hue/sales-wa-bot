@@ -43,6 +43,7 @@ function dispatch(body) {
     return { success: false, error: error };
   }
   switch (body.action) {
+    case "absentDuty": return absentDuty(body);
     case "listDuty": return listDuty(body);
     case "confirmDuty": return confirmDuty(body);
     case "changeDuty": return changeDuty(body);
