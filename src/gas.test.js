@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import vm from "node:vm";
 
-const source = await readFile(new URL("../gas/Code.gs", import.meta.url), "utf8");
+const source = (await readFile(new URL("../gas/Code.gs", import.meta.url), "utf8")) + "\n" +
+  (await readFile(new URL("../gas/LoadingDuty.gs", import.meta.url), "utf8"));
 
 function makeSheet(name, values) {
   const rows = values.map((row) => [...row]);
@@ -84,7 +85,10 @@ function makeApi({ legacySetup = false } = {}) {
     Logger: { log: (message) => logs.push(message) },
     Utilities: {
       getUuid: () => "test-id-" + (++id),
-      formatDate: (date, zone, pattern) => new Intl.DateTimeFormat("en-CA", {
+      formatDate: (date, zone, pattern) => pattern === "HH:mm"
+        ? new Intl.DateTimeFormat("en-GB", {
+          timeZone: zone, hour: "2-digit", minute: "2-digit", hourCycle: "h23"
+        }).format(date) : new Intl.DateTimeFormat("en-CA", {
         timeZone: zone, year: "numeric", month: "2-digit", day: "2-digit"
       }).format(date)
     },
@@ -98,6 +102,7 @@ function makeApi({ legacySetup = false } = {}) {
     today,
     tables,
     logs,
+    context,
     dispatch: context.dispatch,
     post(action, body = {}, secret = "test-secret") {
       const response = context.doPost({ postData: { contents: JSON.stringify({ action, secret, ...body }) } });
@@ -105,6 +110,37 @@ function makeApi({ legacySetup = false } = {}) {
     }
   };
 }
+
+test("piket memakai tanggal Sheets, otorisasi, dan riwayat nyata dalam simulasi", () => {
+  const api = makeApi();
+  const names = ["Satria", "Masruri", "Marlinto", "Yayan"];
+  api.tables.get("User").rows.splice(1, 10,
+    ...names.map((name, i) => [String(1001 + i), name, "SALES", "S" + (i + 1), "AKTIF"]),
+    ["1005", "Supervisor", "SUPERVISOR", "", "AKTIF"]);
+  api.tables.get("Sales").rows.splice(0, 10, ["id", "nama", "status"],
+    ...names.map((name, i) => ["S" + (i + 1), name, "AKTIF"]));
+  assert.equal(api.post("listDuty", { actor_phone: "1001" }).success, false);
+  const first = api.post("listDuty", { actor_phone: "1005" });
+  assert.equal(first.success, true, JSON.stringify(first));
+  assert.equal(first.days[0].name, "Satria");
+  const settings = api.tables.get("Pengaturan").rows;
+  const anchor = settings.find(row => row[0] === "LOADING_DUTY_ANCHOR");
+  anchor[1] = new api.context.Date("2026-11-22T17:00:00Z");
+  const again = api.post("listDuty", { actor_phone: "1005" });
+  assert.equal(again.success, true, JSON.stringify(again));
+  const change = { actor_phone: "1005", date: api.today, sales_id: "S2", message_id: "change-1" };
+  assert.equal(api.post("changeDuty", change).success, true);
+  assert.equal(api.post("changeDuty", change).success, true);
+  assert.equal(api.post("confirmDuty", { actor_phone: "1001", message_id: "wrong" }).confirmed, false);
+  assert.equal(api.post("confirmDuty", { actor_phone: "1002", message_id: "right" }).confirmed, true);
+  assert.equal(api.post("confirmDuty", { actor_phone: "1002", message_id: "right" }).confirmed, false);
+  assert.equal(api.post("stopDuty", { actor_phone: "1001", message_id: "stop-bad" }).success, false);
+  assert.equal(api.post("stopDuty", { actor_phone: "1005", message_id: "stop-good" }).success, true);
+  const [headers, row] = api.tables.get("Loading_Duty").rows;
+  assert.equal(row[1], "S2");
+  assert.equal(row[3], "CONFIRMED");
+  assert.equal(JSON.parse(row[headers.indexOf("changes")]).length, 2);
+});
 
 test("manual dispatch without a POST payload reports how to run it", () => {
   const api = makeApi();
