@@ -32,3 +32,12 @@ test("only known command families trigger a user lookup", () => {
   assert.equal(isKnownCommand("Setting reminder ON 18:00 22:00 60"), true);
   assert.equal(isKnownCommand("halo semua"), false);
 });
+
+test("supervisor command families reach the handler", () => {
+  for (const command of ["Jadwal piket", "Ubah giliran piket", "Stop pengingat",
+    "Pilih piket 1", "Konfirmasi piket", "Ranking mingguan", "Cek sistem",
+    "Rekap tim", "Periode", "Total setoran hari ini", "Setting target 500000",
+    "Aktifkan sales TEST", "Nonaktifkan sales TEST"]) {
+    assert.equal(isKnownCommand(command), true, command);
+  }
+});

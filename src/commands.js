@@ -43,7 +43,7 @@ export function parseDateInput(value) {
 }
 
 export function isKnownCommand(text) {
-  return /^(?:jadwal\s+piket\b|ubah\s+giliran\s+piket\b|stop\s+pengingat\b|hadir\b|pilih\s+piket\b|konfirmasi\s+piket\b|\/?help|cek\s+sistem\b|preview\s+reminder\b|riwayat\s+reminder\b|reminder\b|setoran\b|edit\s+setoran\b|total\s+setoran\b|rekap\b|target\b|setting\b|periode\b|aktifkan\s+sales\b|nonaktifkan\s+sales\b)/i.test(String(text || "").trim());
+  return /^(?:jadwal\s+piket\b|ubah\s+giliran\s+piket\b|stop\s+pengingat\b|hadir\b|pilih\s+piket\b|konfirmasi\s+piket\b|\/?help|cek\s+sistem\b|ranking\s+mingguan\b|preview\s+reminder\b|riwayat\s+reminder\b|reminder\b|setoran\b|edit\s+setoran\b|total\s+setoran\b|rekap\b|target\b|setting\b|periode\b|aktifkan\s+sales\b|nonaktifkan\s+sales\b)/i.test(String(text || "").trim());
 }
 
 export function todayJakarta(date = new Date()) {
