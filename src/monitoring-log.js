@@ -60,6 +60,7 @@ export async function summarizeMonitoringErrors(now = Date.now()) {
   if (!entries.length) return { total: null, lastHour: null, last24Hours: null, since: null, lastRecoveryAt: null };
   const result = {
     total: errors.length,
+    lastErrorAt: errors.at(-1)?.timestamp || null,
     lastHour: 0,
     last24Hours: 0,
     since: entries.find((entry) => entry.type === "BASELINE")?.timestamp || entries[0].timestamp,

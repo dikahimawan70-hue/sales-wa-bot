@@ -35,6 +35,6 @@ export async function handleDutyConfirmation({ message, senderPhone, callApi, re
     CLOSED: "Piket ini sudah ditutup. Hubungi supervisor untuk pemeriksaan."
   };
   await reply(result.confirmed
-    ? result.late ? "✅ Konfirmasi terlambat dicatat. Status akhir piket tetap tercatat." : "✅ OK Terima kasih!"
+    ? "✅ OK Terima kasih!"
     : "ℹ️ " + (responses[result.reason] || "Konfirmasi piket belum dapat dicatat. Hubungi supervisor."));
 }

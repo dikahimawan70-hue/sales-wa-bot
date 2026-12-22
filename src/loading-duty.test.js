@@ -38,7 +38,7 @@ test("HADIR meneruskan ID balasan dan selalu memberi hasil kepada pengirim",asyn
     }});
   assert.match(replies[0],/tidak terjadwal/);
   await handleDutyConfirmation({message,senderPhone:"1001",reply:async text=>replies.push(text),callApi:async()=>({confirmed:true,late:true})});
-  assert.match(replies[1],/terlambat dicatat/);
+  assert.equal(replies[1],"✅ OK Terima kasih!");
   await handleDutyConfirmation({message,senderPhone:"1001",reply:async text=>replies.push(text),callApi:async()=>({confirmed:true})});
   assert.match(replies[2],/Terima kasih/);
 });

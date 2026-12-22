@@ -532,11 +532,16 @@ async function handleCommand({ sock, message, text, user, senderPhone }) {
     }
     const checks = result?.checks || [];
     const sheetChecks = checks.filter((check) => ["Sales", "Setoran", "Periode"].includes(check.name));
-    const sheetsStatus = !apiConnected ? "ERROR" : sheetChecks.length
-      ? (sheetChecks.some((check) => check.status === "OK") ? "CONNECTED" : "ERROR") : "N/A";
+    const sheetsStatus = !apiConnected ? "ERROR" : sheetChecks.length === 3
+      ? (sheetChecks.every((check) => check.status === "OK") ? "CONNECTED" : "ERROR") : "N/A";
     if (sheetsStatus === "CONNECTED") sheetsChecksSucceeded++;
     else if (sheetsStatus === "ERROR") sheetsChecksFailed++;
     const runtime = await getPm2Runtime();
+    let version;
+    try {
+      const { stdout } = await execFileAsync("git", ["rev-parse", "--short", "HEAD"], { timeout: 1500 });
+      version = stdout.trim();
+    } catch {}
     const memory = process.memoryUsage();
     const cpu = process.cpuUsage();
     const cpuPercent = ((cpu.user + cpu.system) / (process.uptime() * 1_000_000)) * 100;
@@ -544,7 +549,7 @@ async function handleCommand({ sock, message, text, user, senderPhone }) {
     try { errorStats = await summarizeMonitoringErrors(); } catch { errorStats = {}; }
     const report = buildHealthCheck({
       socketStatus: whatsappConnected ? "CONNECTED" : reconnecting ? "RECONNECTING" : "DISCONNECTED",
-      sheetsStatus, schedulerStatus: schedulerRunning ? "RUNNING" : "STOPPED",
+      sheetsStatus, apiConnected, version, schedulerStatus: schedulerRunning ? "RUNNING" : "STOPPED",
       handlerStatus: errorStats.MESSAGE_HANDLER_LAST_HOUR ? "ATTENTION" : "NORMAL",
       autoRecapStatus: schedulerRunning ? "ACTIVE" : "INACTIVE",
       checks, operations: result?.operations, reminderConfig: result?.operations?.reminder || activeReminderConfig,
