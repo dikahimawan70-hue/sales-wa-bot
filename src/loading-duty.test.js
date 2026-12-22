@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
 import vm from "node:vm";
-import {dutyDate,dutySlot,roster} from "./loading-duty.js";
+import {dutyDate,dutySlot,roster,dutyMessage,handleDutyConfirmation} from "./loading-duty.js";
 const ctx=vm.createContext({});
 vm.runInContext(readFileSync(new URL("../gas/LoadingDuty.gs",import.meta.url),"utf8"),ctx);
 test("rotasi tetap dan Minggu dilewati",()=>{
@@ -18,6 +18,29 @@ test("slot 14:15 hingga 17:00 WIB",()=>{
   assert.equal(dutySlot("17:00"),1020);
   assert.equal(dutySlot("17:01"),null);
   assert.equal(dutyDate(new Date("2026-12-13T17:15:00Z")).date,"2026-12-14");
+});
+
+test("pengingat piket menyertakan mention dan petunjuk respons grup",()=>{
+  const message=dutyMessage({kind:"reminder",name:"Petugas Uji",phone:"1001"});
+  assert.deepEqual(message.mentions,["1001@s.whatsapp.net"]);
+  assert.match(message.text,/HADIR di grup ini/);
+  assert.match(dutyMessage({kind:"followup",name:"Petugas Uji"}).text,/konfirmasi terlambat/);
+});
+
+test("HADIR meneruskan ID balasan dan selalu memberi hasil kepada pengirim",async()=>{
+  const message={key:{id:"reply-1"},message:{extendedTextMessage:{contextInfo:{stanzaId:"reminder-1"}}}};
+  const replies=[];
+  await handleDutyConfirmation({message,senderPhone:"1001",reply:async text=>replies.push(text),
+    callApi:async(action,body)=>{
+      assert.equal(action,"confirmDuty");
+      assert.deepEqual(body,{actor_phone:"1001",message_id:"reply-1",quoted_id:"reminder-1"});
+      return {confirmed:false,reason:"NOT_ASSIGNED"};
+    }});
+  assert.match(replies[0],/tidak terjadwal/);
+  await handleDutyConfirmation({message,senderPhone:"1001",reply:async text=>replies.push(text),callApi:async()=>({confirmed:true,late:true})});
+  assert.match(replies[1],/terlambat dicatat/);
+  await handleDutyConfirmation({message,senderPhone:"1001",reply:async text=>replies.push(text),callApi:async()=>({confirmed:true})});
+  assert.match(replies[2],/Terima kasih/);
 });
 
 function simulation(date,clock) {

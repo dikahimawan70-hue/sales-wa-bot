@@ -4,7 +4,7 @@ const DUTY_HEADERS = ["date","sales_id","name","status","confirmed_at","final_at
 function dutySheet() {
   let s = getSheetIfExists("Loading_Duty");
   if (!s) {
-    s = SpreadsheetApp.getActiveSpreadsheet().insertSheet("Loading_Duty");
+    s = getDatabaseSpreadsheet().insertSheet("Loading_Duty");
     s.getRange(1,1,1,DUTY_HEADERS.length).setValues([DUTY_HEADERS]);
   }
   const h = readSheet(s).headers;
@@ -87,7 +87,7 @@ function dutyAnchor(today) {
 }
 function dutyRead(s) {
   const t=readSheet(s);
-  return t.rows.map(r=>({row:r.rowNumber,...r,date:rowDate(r.date)})).filter(r=>r.date);
+  return t.rows.map(r=>({row:r.rowNumber,...r,date:rowDate(r.date),sales_id:dutyId(r.sales_id)})).filter(r=>r.date);
 }
 function dutyGet(s,rows,date,people,anchor) {
   let r=rows.find(x=>x.date===date);
@@ -98,6 +98,7 @@ function dutyGet(s,rows,date,people,anchor) {
   r=dutyRead(s).find(x=>x.date===date); rows.push(r); return r;
 }
 function dutyJson(v,fallback) { try { return JSON.parse(v || JSON.stringify(fallback)); } catch(e) { throw new Error("Riwayat piket tidak valid."); } }
+function dutyId(value) { return value === null || value === undefined ? "" : String(value).trim(); }
 function dutySave(s,r,updates) { setRowValues(s,readSheet(s).headers,r.row,updates); Object.assign(r,updates); }
 function dutyContext() {
   const s=dutySheet(), today=todayJakarta(), people=dutyPeople(), anchor=dutyAnchor(today);
@@ -178,7 +179,7 @@ function absentDuty(body) {
     dutySave(c.s,r,{changes:JSON.stringify(changes)});
     dutySave(c.s,r,{sales_id:replacement.id,name:replacement.name,status,slots:event.slots_after});
     dutyReconcile(c.s,c.rows,c.today,c.anchor,c.people);
-    return {job:send ? {date:c.today,name:replacement.name,old_name:event.old_name,kind:"replacement",slot,message_id:outbound} : null};
+    return {job:send ? {date:c.today,name:replacement.name,phone:replacement.phone,old_name:event.old_name,kind:"replacement",slot,message_id:outbound} : null};
   });
 }
 function listDuty(body) {
@@ -197,13 +198,30 @@ function confirmDuty(body) {
   return withLock(()=>{
     const actor=getActor(body.actor_phone,["SALES","SUPERVISOR"]), id=cleanMessageId(body.message_id);
     const c=dutyContext();
-    // A previous unconfirmed duty remains eligible until its next workday at 07:00.
     const clock=Utilities.formatDate(new Date(),TIME_ZONE,"HH:mm");
+    const actorId=dutyId(actor.sales_id), quoted=dutyId(body.quoted_id);
+    if(!actorId) return {confirmed:false,reason:"NOT_ASSIGNED"};
+    if(c.rows.some(x=>dutyJson(x.message_ids,[]).includes(id))) return {confirmed:false,reason:"ALREADY_CONFIRMED"};
     let prev=addDays(c.today,-1); if(dutyDay(prev)===0) prev=addDays(prev,-1);
-    let r=c.rows.find(x=>x.date===prev && x.status==="PENDING_CONFIRMATION" && clock<"07:00");
+    const previous=c.rows.find(x=>x.date===prev);
+    // The follow-up acknowledges a finalized record without changing its final status.
+    if(previous && dutyId(previous.sales_id)===actorId && previous.status==="BELUM KONFIRMASI" && previous.followup==="SENT") {
+      const changes=dutyJson(previous.changes,[]);
+      const followup=changes.filter(x=>x.type==="FOLLOWUP_SENT").at(-1);
+      const matches=quoted ? (followup ? quoted===followup.message_id : clock<"14:15") : clock<"14:15";
+      if(matches) {
+        if(changes.some(x=>x.type==="LATE_ACKNOWLEDGED")) return {confirmed:false,reason:"ALREADY_CONFIRMED_LATE"};
+        changes.push({type:"LATE_ACKNOWLEDGED",message_id:id,at:new Date().toISOString()});
+        dutySave(c.s,previous,{changes:JSON.stringify(changes),message_ids:JSON.stringify(dutyJson(previous.message_ids,[]).concat(id))});
+        return {confirmed:true,late:true};
+      }
+    }
+    // A previous unconfirmed duty remains eligible until its next workday at 07:00.
+    let r=previous && previous.status==="PENDING_CONFIRMATION" && clock<"07:00" ? previous : null;
     if(!r) r=dutyGet(c.s,c.rows,c.today,c.people,c.anchor);
-    if(!r || r.sales_id!==actor.sales_id || ["CONFIRMED","BELUM KONFIRMASI"].includes(r.status)) return {confirmed:false};
-    if(c.rows.some(x=>dutyJson(x.message_ids,[]).includes(id))) return {confirmed:false};
+    if(!r || dutyId(r.sales_id)!==actorId) return {confirmed:false,reason:"NOT_ASSIGNED"};
+    if(r.status==="CONFIRMED") return {confirmed:false,reason:"ALREADY_CONFIRMED"};
+    if(r.status==="BELUM KONFIRMASI") return {confirmed:false,reason:"CLOSED"};
     dutySave(c.s,r,{status:"CONFIRMED",confirmed_at:new Date(),message_ids:JSON.stringify(dutyJson(r.message_ids,[]).concat(id))});
     return {confirmed:true};
   });
@@ -245,7 +263,8 @@ function tickDuty(body) {
       if(due>c.today || (due===c.today && clock<"07:00")) continue;
       const send=due===c.today && clock==="07:00" && !previous.stopped_by && !previous.followup;
       dutySave(c.s,previous,{status:"BELUM KONFIRMASI",final_at:new Date(),followup:send?"CLAIMED":"SKIPPED"});
-      if(send) jobs.push({date:previous.date,name:previous.name,kind:"followup",slot:"followup"});
+      if(send) jobs.push({date:previous.date,name:previous.name,
+        phone:(c.people.find(p=>dutyId(p.id)===dutyId(previous.sales_id)) || {}).phone || "",kind:"followup",slot:"followup"});
     }
     if(dutyDay(c.today)===0) return {jobs};
     dutyGet(c.s,c.rows,c.today,c.people,c.anchor);
@@ -261,7 +280,9 @@ function tickDuty(body) {
     if(!slots[slot]) {
       slots[slot]={status:"CLAIMED",at:new Date().toISOString(),message_id:cleanMessageId(body.outbound_message_id),sales_id:r.sales_id};
       dutySave(c.s,r,{slots:JSON.stringify(slots),status:clock==="17:00"?"PENDING_CONFIRMATION":"REMINDED"});
-      jobs.push({date:c.today,name:r.name,kind:"reminder",slot,message_id:body.outbound_message_id});
+      jobs.push({date:c.today,name:r.name,
+        phone:(c.people.find(p=>dutyId(p.id)===dutyId(r.sales_id)) || {}).phone || "",
+        kind:"reminder",slot,message_id:body.outbound_message_id});
     }
     return {jobs};
   });
@@ -270,7 +291,17 @@ function finishDuty(body) {
   return withLock(()=>{
     const s=dutySheet(), r=dutyRead(s).find(x=>x.date===validDate(body.date));
     if(!r) return {};
-    if(body.slot==="followup") dutySave(s,r,{followup:body.success?"SENT":"FAILED"});
+    if(body.slot==="followup") {
+      const updates={followup:body.success?"SENT":"FAILED"};
+      if(body.success && body.message_id) {
+        const messageId=cleanMessageId(body.message_id), changes=dutyJson(r.changes,[]);
+        if(!changes.some(x=>x.type==="FOLLOWUP_SENT" && x.message_id===messageId)) {
+          changes.push({type:"FOLLOWUP_SENT",message_id:messageId,at:new Date().toISOString()});
+          updates.changes=JSON.stringify(changes);
+        }
+      }
+      dutySave(s,r,updates);
+    }
     else {
       const slots=dutyJson(r.slots,{});
       if(slots[body.slot] && slots[body.slot].status!=="SUPERSEDED" &&

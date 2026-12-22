@@ -20,6 +20,12 @@ test("temporary service failures advise a safe retry", () => {
   assert.match(reply, /cek setoran terlebih dahulu/i);
 });
 
+test("database configuration failures direct the operator to the spreadsheet setup", () => {
+  const reply = formatCommandError(new Error("Database spreadsheet belum dikonfigurasi. Jalankan configureDatabaseSpreadsheet dari editor spreadsheet."));
+  assert.match(reply, /konfigurasi spreadsheet/i);
+  assert.doesNotMatch(reply, /layanan data sedang lambat/i);
+});
+
 test("technical internals and secret-like text never appear in the reply", () => {
   const reply = formatCommandError(new Error("fetch failed with secret=do-not-show at Code.gs:999"));
   assert.doesNotMatch(reply, /do-not-show|Code\.gs|fetch failed/);

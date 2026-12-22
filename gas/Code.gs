@@ -1,5 +1,6 @@
 const TIME_ZONE = "Asia/Jakarta";
 const DEFAULT_DAILY_TARGET = 500000;
+let databaseSpreadsheet = null;
 const COLUMN_GROUPS = [
   ["id", "deposit_id", "id_setoran"], ["tanggal", "date", "tanggal_setoran"], ["periode_id", "period_id"],
   ["sales_name", "nama_sales"], ["amount", "nominal"], ["timestamp", "created_at", "waktu_input", "waktu"],
@@ -850,7 +851,7 @@ function readSetting(key) {
 function writeSetting(key, settingValue, description) {
   let sheet = getSheetIfExists("Pengaturan") || getSheetIfExists("Setting");
   if (!sheet) {
-    sheet = SpreadsheetApp.getActiveSpreadsheet().insertSheet("Pengaturan");
+    sheet = getDatabaseSpreadsheet().insertSheet("Pengaturan");
     sheet.getRange(1, 1, 1, 3).setValues([["Parameter", "Nilai", "Keterangan"]]);
   }
   const table = readSheet(sheet);
@@ -986,11 +987,12 @@ function setWeeklyRankingConfig(body) {
 }
 
 function buildWeeklyRanking(date) {
+  const holidays = workdayHolidays();
   const period = getActivePeriod(date, false);
   const endDate = date < period.end_date ? date : period.end_date;
   let elapsedDays = 0;
   for (let cursor = period.start_date; cursor <= endDate; cursor = addDays(cursor, 1)) {
-    if (isWorkday(cursor)) elapsedDays++;
+    if (isWorkday(cursor, holidays)) elapsedDays++;
   }
   elapsedDays = Math.min(elapsedDays, period.effective_days);
   if (!elapsedDays) return null;
@@ -1008,7 +1010,7 @@ function buildWeeklyRanking(date) {
       sales_id: person.sales_id, name: person.nama, total: total, target: target,
       achievement: percent(total, target),
       achieved_days: Math.min(elapsedDays, Object.keys(byDate).filter(function (day) {
-        return isWorkday(day) && byDate[day] >= period.daily_target;
+        return isWorkday(day, holidays) && byDate[day] >= period.daily_target;
       }).length)
     };
   }).sort(function (a, b) { return b.achievement - a.achievement || b.total - a.total; });
@@ -1024,31 +1026,12 @@ function buildWeeklyRanking(date) {
 function claimWeeklyRanking(body) {
   const date = validDate(body.date);
   if (date > todayJakarta()) return { report: null };
-  return withLock(function () {
-    const report = buildWeeklyRanking(date);
-    if (!report) return { report: null, complete: true };
-    const key = "WEEKLY:" + report.period_id + ":" + date;
-    const sheet = ensureTable("Ranking_Log");
-    const table = readSheet(sheet);
-    const existing = table.rows.find(function (row) { return String(value(row, ["report_key"])) === key; });
-    const status = existing && String(value(existing, ["status"])).toUpperCase();
-    const updatedAt = existing && new Date(value(existing, ["updated_at"])).getTime();
-    const lease = Date.now() - 5 * 60 * 1000;
-    if (status === "TERKIRIM") return { report: null, complete: true };
-    if ((status === "CLAIMED" && Number.isFinite(updatedAt) && updatedAt > lease) ||
-        (status === "GAGAL" && Number.isFinite(updatedAt) && updatedAt > Date.now() - 60 * 1000)) return { report: null, complete: false };
-    const outboundId = String(value(existing, ["whatsapp_message_id"]) || body.outbound_message_id || "");
-    if (!outboundId) throw new Error("ID pesan ranking tidak tersedia.");
-    if (existing) setRowValues(sheet, table.headers, existing.rowNumber, {
-      status: "CLAIMED", whatsapp_message_id: outboundId, updated_at: new Date()
-    });
-    else appendObject(sheet, {
-      report_key: key, report_type: "WEEKLY", period_id: report.period_id,
-      start_date: report.start_date, end_date: date, status: "CLAIMED", whatsapp_message_id: outboundId, updated_at: new Date()
-    });
-    return { report: Object.assign({ report_key: key, outbound_message_id: outboundId }, report) };
-  });
+  const report = buildWeeklyRanking(date);
+  if (!report) return { report: null, complete: true };
+  const key = "WEEKLY:" + report.period_id + ":" + date;
+  return claimRankingReport(key, "WEEKLY", report.period_id, report.start_date, date, report, body);
 }
+
 
 function finishRanking(body) {
   return withLock(function () {
@@ -1066,6 +1049,7 @@ function finishRanking(body) {
 }
 
 function buildPeriodEndRanking(period) {
+  const holidays = workdayHolidays();
   const allSales = getSalesDirectory(false);
   const activeIds = getActiveSales().map(function (person) { return person.sales_id; });
   const rows = deposits().filter(function (row) {
@@ -1081,7 +1065,7 @@ function buildPeriodEndRanking(period) {
     const byDate = {};
     own.forEach(function (row) { byDate[row.date] = (byDate[row.date] || 0) + row.amount; });
     const achievedDays = Math.min(period.effective_days, Object.keys(byDate).filter(function (date) {
-      return isWorkday(date) && byDate[date] >= period.daily_target;
+      return isWorkday(date, holidays) && byDate[date] >= period.daily_target;
     }).length);
     return {
       sales_id: person.sales_id, name: person.nama, total: total, target: target,
@@ -1101,51 +1085,67 @@ function buildPeriodEndRanking(period) {
 }
 
 function claimNextPeriodRanking(body) {
-  return withLock(function () {
-    const periods = readTable("Periode", []).rows.map(function (row) {
+  const periods = readTable("Periode", []).rows.map(function (row) {
     return {
-      id: String(value(row, ["id", "periode_id"]) || ""),
       start_date: rowDate(value(row, ["start_date", "tanggal_mulai", "mulai", "start"])),
       end_date: rowDate(value(row, ["end_date", "tanggal_selesai", "selesai", "end"]))
     };
-  }).filter(function (period) { return period.start_date && period.end_date && period.end_date <= todayJakarta(); })
-    .sort(function (a, b) { return a.end_date.localeCompare(b.end_date); });
+  }).filter(function (period) {
+    return period.start_date && period.end_date && period.end_date <= todayJakarta();
+  }).sort(function (a, b) { return a.end_date.localeCompare(b.end_date); });
   const seen = {};
+  const log = getSheetIfExists("Ranking_Log");
+  const entries = log ? readSheet(log).rows : [];
   let pending = false;
   for (let i = 0; i < periods.length; i++) {
-    const candidate = periods[i];
-    const period = getActivePeriod(candidate.end_date, false);
+    const period = getActivePeriod(periods[i].end_date, false);
     const identity = (period.id || "PERIOD") + ":" + period.start_date + ":" + period.end_date;
     if (seen[identity]) continue;
     seen[identity] = true;
     const key = "PERIOD:" + identity;
+    const existing = entries.find(function (row) { return String(value(row, ["report_key"])) === key; });
+    const state = rankingClaimState(existing);
+    if (state === "complete") continue;
+    if (state === "pending") { pending = true; continue; }
+    const report = buildPeriodEndRanking(period);
+    return claimRankingReport(key, "PERIOD", identity, period.start_date, period.end_date, report, body);
+  }
+  return { report: null, complete: !pending };
+}
+
+function rankingClaimState(existing) {
+  if (!existing) return "available";
+  const status = String(value(existing, ["status"])).toUpperCase();
+  const updatedAt = new Date(value(existing, ["updated_at"])).getTime();
+  if (status === "TERKIRIM") return "complete";
+  if (Number.isFinite(updatedAt) && (
+      (status === "CLAIMED" && updatedAt > Date.now() - 5 * 60 * 1000) ||
+      (status === "GAGAL" && updatedAt > Date.now() - 60 * 1000))) return "pending";
+  return "available";
+}
+
+// Calculate reports before taking the shared lock. Recheck the claim under lock.
+function claimRankingReport(key, type, periodId, start, end, report, body) {
+  return withLock(function () {
     const sheet = ensureTable("Ranking_Log");
     const table = readSheet(sheet);
     const existing = table.rows.find(function (row) { return String(value(row, ["report_key"])) === key; });
-    const status = existing && String(value(existing, ["status"])).toUpperCase();
-    const updatedAt = existing && new Date(value(existing, ["updated_at"])).getTime();
-    if (status === "TERKIRIM") continue;
-    if ((status === "CLAIMED" && Number.isFinite(updatedAt) && updatedAt > Date.now() - 5 * 60 * 1000) ||
-        (status === "GAGAL" && Number.isFinite(updatedAt) && updatedAt > Date.now() - 60 * 1000)) {
-      pending = true;
-      continue;
-    }
-    const report = buildPeriodEndRanking(period);
+    const state = rankingClaimState(existing);
+    if (state !== "available") return { report: null, complete: state === "complete" };
     const outboundId = String(value(existing, ["whatsapp_message_id"]) || body.outbound_message_id || "");
     if (!outboundId) throw new Error("ID pesan ranking tidak tersedia.");
     if (existing) setRowValues(sheet, table.headers, existing.rowNumber, {
       status: "CLAIMED", whatsapp_message_id: outboundId, updated_at: new Date()
     });
     else appendObject(sheet, {
-      report_key: key, report_type: "PERIOD", period_id: identity,
-      start_date: period.start_date, end_date: period.end_date,
-      status: "CLAIMED", whatsapp_message_id: outboundId, updated_at: new Date()
+      report_key: key, report_type: type, period_id: periodId,
+      start_date: start, end_date: end, status: "CLAIMED",
+      whatsapp_message_id: outboundId, updated_at: new Date()
     });
     return { report: Object.assign({ report_key: key, outbound_message_id: outboundId }, report) };
-  }
-    return { report: null, complete: !pending };
   });
 }
+
 
 function addDays(date, days) {
   const value = new Date(date + "T00:00:00Z");
@@ -1416,10 +1416,13 @@ function assertWorkday(date) {
   if (!isWorkday(date)) throw new Error("Tanggal tersebut merupakan hari libur dan tidak menerima setoran.");
 }
 
-function isWorkday(date) {
+function isWorkday(date, holidays) {
   if (new Date(date + "T00:00:00Z").getUTCDay() === 0) return false;
-  const holidays = String(setting("holiday_dates") || "").split(/[,\n;]/).map(function (item) { return item.trim(); });
-  return holidays.indexOf(date) < 0;
+  return (holidays || workdayHolidays()).indexOf(date) < 0;
+}
+
+function workdayHolidays() {
+  return String(setting("holiday_dates") || "").split(/[,\n;]/).map(function (item) { return item.trim(); });
 }
 
 function setting(key) {
@@ -1506,7 +1509,7 @@ function withLock(callback) {
 function ensureTable(name) {
   let sheet = getSheetIfExists(name);
   if (!sheet) {
-    sheet = SpreadsheetApp.getActiveSpreadsheet().insertSheet(name);
+    sheet = getDatabaseSpreadsheet().insertSheet(name);
     sheet.getRange(1, 1, 1, TABLE_HEADERS[name].length).setValues([TABLE_HEADERS[name]]);
   } else {
     ensureHeaders(sheet, TABLE_HEADERS[name]);
@@ -1532,7 +1535,21 @@ function getSheet(name) {
 }
 
 function getSheetIfExists(name) {
-  return SpreadsheetApp.getActiveSpreadsheet().getSheetByName(name);
+  return getDatabaseSpreadsheet().getSheetByName(name);
+}
+
+// Web apps do not have an active spreadsheet. Open the configured database explicitly.
+function getDatabaseSpreadsheet() {
+  if (databaseSpreadsheet) return databaseSpreadsheet;
+  const id = PropertiesService.getScriptProperties().getProperty("SPREADSHEET_ID");
+  if (!id) throw new Error("Database spreadsheet belum dikonfigurasi. Jalankan configureDatabaseSpreadsheet dari editor spreadsheet.");
+  try {
+    databaseSpreadsheet = SpreadsheetApp.openById(id);
+  } catch (error) {
+    throw new Error("Database spreadsheet tidak dapat dibuka. Periksa SPREADSHEET_ID dan akses spreadsheet pada Apps Script.");
+  }
+  if (!databaseSpreadsheet) throw new Error("Database spreadsheet tidak dapat dibuka. Periksa SPREADSHEET_ID dan akses spreadsheet pada Apps Script.");
+  return databaseSpreadsheet;
 }
 
 function readTable(name, required) {

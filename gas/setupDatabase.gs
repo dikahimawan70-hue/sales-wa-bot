@@ -1,6 +1,21 @@
+// Run from the spreadsheet-bound editor once to connect the web app to this database.
+function configureDatabaseSpreadsheet() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  if (!ss) throw new Error("Jalankan configureDatabaseSpreadsheet dari editor spreadsheet yang dipakai bot.");
+  const properties = PropertiesService.getScriptProperties();
+  const id = ss.getId();
+  const existing = properties.getProperty("SPREADSHEET_ID");
+  if (existing && existing !== id) {
+    throw new Error("SPREADSHEET_ID sudah menunjuk spreadsheet lain. Periksa Script Properties sebelum mengubahnya.");
+  }
+  properties.setProperty("SPREADSHEET_ID", id);
+  Logger.log("Database spreadsheet berhasil dikonfigurasi.");
+}
+
 function setupDatabase() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   if (!ss) throw new Error("Jalankan setupDatabase dari spreadsheet yang akan dipakai bot.");
+  configureDatabaseSpreadsheet();
 
   const structures = {
     Sales: [

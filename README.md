@@ -36,6 +36,10 @@ Target:
 - Audit log
 - HELP
 
+## Piket loading
+
+Pengingat piket dikirim ke grup dan menyebut petugas terjadwal jika nomor tersedia. Petugas membalas `HADIR` di grup untuk menghentikan pengingat hari itu. Bot memberi tahu jika pengirim tidak terjadwal atau konfirmasi sudah tercatat. Untuk pengingat susulan pukul 07.00 pada hari kerja berikutnya, `HADIR` mencatat konfirmasi terlambat dan mempertahankan status akhir yang sudah ditutup. Balas langsung pesan susulan agar bot dapat mengenali catatan yang dimaksud.
+
 ## Supervisor bot configuration
 
 - `Cek sistem` performs a read-only check of WhatsApp/group reachability, the Sheets API response, active sales, Setoran data, today's company period, and reminder settings.
@@ -57,9 +61,10 @@ must never be committed to Git.
 ## Setup
 
 1. Copy `.env.example` to `.env`; fill in the existing group's ID, the deployed Apps Script URL, and a long random API secret. Keep the same secret in Apps Script **Project Settings → Script Properties** as `GOOGLE_APPS_SCRIPT_SECRET`.
-2. Deploy `gas/Code.gs` as a web app that runs as the spreadsheet owner. Keep `.env` and WhatsApp `auth/` local to the bot host.
-3. Run `setupDatabase()` from [`gas/setupDatabase.gs`](gas/setupDatabase.gs) in the bound spreadsheet. It creates missing tabs and headers without overwriting existing rows. The bot reads WhatsApp numbers and roles from `Sales` (`ID`, `Nama`, `Nomor WhatsApp`, `Role`, `Status`); `Pengaturan` (`Parameter`, `Nilai`) is supported for settings. Fill `Periode` with the company's own start/end dates, effective days, target, and `AKTIF` status. The bot reads those dates directly and does not derive periods from the national calendar. Repeated rows with identical date ranges, effective days, and target are treated as copies of the same logical period. Overlapping rows with different rules remain an error. The setup intentionally does not invent sales identities or period dates. Header names may be Indonesian or English equivalents handled by the script.
-4. `Setoran` must exist with its normal deposit columns. The Apps Script adds missing message ID and update columns without clearing existing data. It creates `Log_Edit`, `Reminder_Log`, and `Daily_Report_Log` when needed. `Setting` may contain a `key` / `value` row named `holiday_dates` with comma-separated `YYYY-MM-DD` dates; Sundays are holidays by default.
+2. Copy all three files in `gas/` into the same spreadsheet-bound Apps Script project. From the spreadsheet editor, run `configureDatabaseSpreadsheet()` once and grant the requested spreadsheet access. It saves the current spreadsheet ID as the `SPREADSHEET_ID` script property. It refuses to replace a different existing ID. A standalone script can instead set `SPREADSHEET_ID` in Script Properties to the intended spreadsheet ID.
+3. For a new database, run `setupDatabase()` from [`gas/setupDatabase.gs`](gas/setupDatabase.gs) in the bound spreadsheet. It creates missing tabs and headers without overwriting existing rows and also configures the ID. For an existing database, `configureDatabaseSpreadsheet()` alone is sufficient. The bot reads WhatsApp numbers and roles from `Sales` (`ID`, `Nama`, `Nomor WhatsApp`, `Role`, `Status`); `Pengaturan` (`Parameter`, `Nilai`) is supported for settings. Fill `Periode` with the company's own start/end dates, effective days, target, and `AKTIF` status. The bot reads those dates directly and does not derive periods from the national calendar. Repeated rows with identical date ranges, effective days, and target are treated as copies of the same logical period. Overlapping rows with different rules remain an error. The setup intentionally does not invent sales identities or period dates. Header names may be Indonesian or English equivalents handled by the script.
+4. Deploy the Apps Script project as a web app that runs as the spreadsheet owner. For an existing deployment, edit the deployment and select a new version so the web app uses the updated files. Keep `.env` and WhatsApp `auth/` local to the bot host. The web app opens the spreadsheet using `SPREADSHEET_ID` because an active spreadsheet is unavailable in web app executions.
+5. `Setoran` must exist with its normal deposit columns. The Apps Script adds missing message ID and update columns without clearing existing data. It creates `Log_Edit`, `Reminder_Log`, and `Daily_Report_Log` when needed. `Setting` may contain a `key` / `value` row named `holiday_dates` with comma-separated `YYYY-MM-DD` dates; Sundays are holidays by default.
 
 ## 24/7 operation and recovery
 

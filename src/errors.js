@@ -31,6 +31,8 @@ const responses = [
     "Jadwal reminder tidak valid. Gunakan format HH:MM, jam akhir setelah jam mulai, dan interval 1–1440 menit."],
   [/Layanan sedang sibuk/i,
     "Layanan sedang memproses permintaan lain. Tunggu sebentar, lalu coba kembali."],
+  [/Database spreadsheet belum dikonfigurasi|Database spreadsheet tidak dapat dibuka/i,
+    "Database bot belum dapat dibuka. Hubungi supervisor/admin untuk memeriksa konfigurasi spreadsheet pada Apps Script."],
   [/tidak merespons tepat waktu|tidak dapat dihubungi|respons yang tidak valid|Permintaan data gagal/i,
     "Layanan data sedang lambat atau tidak terhubung. Tunggu sebentar, lalu coba kembali. Jika perintah mungkin sudah diproses, cek setoran terlebih dahulu."],
   [/API Google Sheets belum dikonfigurasi|URL API Google Sheets tidak valid|Akses API ditolak|Sheet .* belum tersedia|Header sheet .* belum tersedia|Kolom sheet .* belum lengkap|Kolom .* tidak tersedia pada sheet/i,

@@ -2,9 +2,13 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import vm from "node:vm";
+import { dutyMessage, handleDutyConfirmation } from "./loading-duty.js";
+import { isKnownCommand } from "./commands.js";
+import { canRunInChat, isCommandChat } from "./message-routing.js";
 
 const source = (await readFile(new URL("../gas/Code.gs", import.meta.url), "utf8")) + "\n" +
-  (await readFile(new URL("../gas/LoadingDuty.gs", import.meta.url), "utf8"));
+  (await readFile(new URL("../gas/LoadingDuty.gs", import.meta.url), "utf8")) + "\n" +
+  (await readFile(new URL("../gas/setupDatabase.gs", import.meta.url), "utf8"));
 
 function makeSheet(name, values) {
   const rows = values.map((row) => [...row]);
@@ -35,7 +39,7 @@ function makeSheet(name, values) {
   };
 }
 
-function makeApi({ legacySetup = false } = {}) {
+function makeApi({ legacySetup = false, webApp = false, spreadsheetId = "test-spreadsheet-id" } = {}) {
   const today = "2026-11-23";
   const tables = new Map([
     ...(!legacySetup ? [["User", makeSheet("User", [
@@ -65,6 +69,7 @@ function makeApi({ legacySetup = false } = {}) {
     ])]] : [])
   ]);
   const spreadsheet = {
+    getId: () => "test-spreadsheet-id",
     getSheetByName: (name) => tables.get(name) || null,
     insertSheet(name) {
       const sheet = makeSheet(name, []);
@@ -74,13 +79,23 @@ function makeApi({ legacySetup = false } = {}) {
   };
   let id = 0;
   const logs = [];
+  const properties = new Map([["GOOGLE_APPS_SCRIPT_SECRET", "test-secret"], ["SPREADSHEET_ID", spreadsheetId]]);
   const context = {
     Date: class extends Date {
       constructor(...args) { super(...(args.length ? args : ["2026-11-23T03:00:00Z"])); }
       static now() { return Date.parse("2026-11-23T03:00:00Z"); }
     },
-    PropertiesService: { getScriptProperties: () => ({ getProperty: () => "test-secret" }) },
-    SpreadsheetApp: { getActiveSpreadsheet: () => spreadsheet },
+    PropertiesService: { getScriptProperties: () => ({
+      getProperty: (key) => properties.get(key) ?? null,
+      setProperty: (key, value) => properties.set(key, value)
+    }) },
+    SpreadsheetApp: {
+      getActiveSpreadsheet: () => webApp ? null : spreadsheet,
+      openById: (id) => {
+        if (id !== spreadsheet.getId()) throw new Error("Spreadsheet unavailable");
+        return spreadsheet;
+      }
+    },
     LockService: { getScriptLock: () => ({ tryLock: () => true, releaseLock: () => {} }) },
     Logger: { log: (message) => logs.push(message) },
     Utilities: {
@@ -102,6 +117,7 @@ function makeApi({ legacySetup = false } = {}) {
     today,
     tables,
     logs,
+    properties,
     context,
     dispatch: context.dispatch,
     post(action, body = {}, secret = "test-secret") {
@@ -155,6 +171,89 @@ function makeDutyApi() {
     pattern === "HH:mm" ? "14:15" : format(date, zone, pattern);
   return api;
 }
+
+test("web app reads and writes the configured spreadsheet without an active container", () => {
+  const api = makeApi({ webApp: true });
+  assert.equal(api.context.SpreadsheetApp.getActiveSpreadsheet(), null);
+  const user = api.post("lookupUser", { nomor_wa: "TEST_PHONE_1" });
+  assert.equal(user.success, true);
+  assert.equal(user.user.sales_id, "S1");
+  const registered = api.post("registerTransaction", {
+    actor_phone: "TEST_PHONE_1", date: api.today, amount: 500000, message_id: "web-app-deposit"
+  });
+  assert.equal(registered.success, true, JSON.stringify(registered));
+  assert.ok(api.tables.has("Transaction_Log"));
+});
+
+test("web app reports missing or inaccessible database configuration", () => {
+  const missing = makeApi({ webApp: true, spreadsheetId: "" });
+  assert.match(missing.post("lookupUser", { nomor_wa: "TEST_PHONE_1" }).error, /Database spreadsheet belum dikonfigurasi/);
+  const inaccessible = makeApi({ webApp: true, spreadsheetId: "unavailable-test-id" });
+  assert.match(inaccessible.post("lookupUser", { nomor_wa: "TEST_PHONE_1" }).error, /Database spreadsheet tidak dapat dibuka/);
+});
+
+test("bound editor configures the database without replacing another spreadsheet", () => {
+  const api = makeApi({ spreadsheetId: "" });
+  api.context.configureDatabaseSpreadsheet();
+  assert.equal(api.properties.get("SPREADSHEET_ID"), "test-spreadsheet-id");
+  api.properties.set("SPREADSHEET_ID", "other-test-id");
+  assert.throws(() => api.context.configureDatabaseSpreadsheet(), /spreadsheet lain/);
+  assert.equal(api.properties.get("SPREADSHEET_ID"), "other-test-id");
+  assert.throws(() => makeApi({ webApp: true }).context.configureDatabaseSpreadsheet(), /editor spreadsheet/);
+});
+
+test("HADIR matches numeric sales IDs read from Sheets", () => {
+  const api = makeDutyApi();
+  api.tables.get("User").rows[1][3] = 1;
+  api.tables.get("Sales").rows[1][0] = 1;
+  const job = api.post("tickDuty", { outbound_message_id: "reminder-1" }).jobs[0];
+  assert.equal(job.name, "Satria");
+  const [headers, row] = api.tables.get("Loading_Duty").rows;
+  row[headers.indexOf("sales_id")] = 1;
+  const result = api.post("confirmDuty", { actor_phone: "1001", message_id: "hadir-1" });
+  assert.equal(result.confirmed, true, JSON.stringify(result));
+  assert.equal(row[headers.indexOf("status")], "CONFIRMED");
+  assert.equal(api.post("confirmDuty", { actor_phone: "1001", message_id: "hadir-2" }).reason, "ALREADY_CONFIRMED");
+  assert.equal(api.post("confirmDuty", { actor_phone: "1002", message_id: "hadir-3" }).reason, "NOT_ASSIGNED");
+});
+
+test("group reminder to HADIR completes through the bot and Apps Script", async () => {
+  const api = makeDutyApi(), group = "test-group@g.us";
+  const job = api.post("tickDuty", { outbound_message_id: "reminder-1" }).jobs[0];
+  const outgoing = dutyMessage(job);
+  assert.deepEqual(outgoing.mentions, ["1001@s.whatsapp.net"]);
+  api.post("finishDuty", { date: api.today, slot: job.slot, message_id: "reminder-1", success: true });
+  assert.equal(isCommandChat(group, group) && isKnownCommand("HADIR") && canRunInChat(group, group, "SALES"), true);
+  const replies = [];
+  await handleDutyConfirmation({
+    message: { key: { id: "reply-1" }, message: { extendedTextMessage: { contextInfo: { stanzaId: "reminder-1" } } } },
+    senderPhone: "1001", reply: async text => replies.push(text),
+    callApi: async (action, body) => api.post(action, body)
+  });
+  assert.match(replies[0], /Terima kasih/);
+  assert.equal(api.post("tickDuty", { outbound_message_id: "reminder-2" }).jobs.length, 0);
+});
+
+test("follow-up accepts a late acknowledgement without rewriting the final status", () => {
+  const api = makeDutyApi();
+  api.post("tickDuty", { outbound_message_id: "reminder-1" });
+  api.context.Date = class extends Date {
+    constructor(...args) { super(...(args.length ? args : ["2026-11-24T00:00:00Z"])); }
+    static now() { return Date.parse("2026-11-24T00:00:00Z"); }
+  };
+  const format = api.context.Utilities.formatDate;
+  api.context.Utilities.formatDate = (date, zone, pattern) => pattern === "HH:mm" ? "07:00" : format(date, zone, pattern);
+  const followup = api.post("tickDuty", { outbound_message_id: "followup-1" }).jobs[0];
+  assert.equal(followup.kind, "followup");
+  api.post("finishDuty", { date: followup.date, slot: "followup", message_id: "followup-1", success: true });
+  const result = api.post("confirmDuty", { actor_phone: "1001", message_id: "late-1", quoted_id: "followup-1" });
+  assert.equal(result.confirmed, true, JSON.stringify(result));
+  assert.equal(result.late, true);
+  const [headers, row] = api.tables.get("Loading_Duty").rows;
+  assert.equal(row[headers.indexOf("status")], "BELUM KONFIRMASI");
+  assert.ok(JSON.parse(row[headers.indexOf("changes")]).some(x => x.type === "LATE_ACKNOWLEDGED"));
+  assert.equal(api.post("confirmDuty", { actor_phone: "1001", message_id: "late-2", quoted_id: "followup-1" }).reason, "ALREADY_CONFIRMED_LATE");
+});
 
 test("TIDAK HADIR menukar antrean, menjaga riwayat dan menolak pengirim lain", () => {
   const api = makeDutyApi();

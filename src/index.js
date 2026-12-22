@@ -6,7 +6,7 @@ import makeWASocket, { DEFAULT_CONNECTION_CONFIG, DisconnectReason, fetchLatestW
 import { Boom } from "@hapi/boom";
 import pino from "pino";
 import qrcode from "qrcode-terminal";
-import { callApi, validateApiConfiguration } from "./api.js";
+import { apiDiagnostic, callApi, validateApiConfiguration } from "./api.js";
 import { findActiveUser } from "./users.js";
 import { formatRupiah, isKnownCommand, parseAmount, parseDateInput, splitTrailingAmount, todayJakarta } from "./commands.js";
 import { helpFor } from "./help.js";
@@ -15,6 +15,7 @@ import { reminderDefaults, reminderPreviewTimes, validateReminderConfig } from "
 import { buildHealthCheck } from "./health.js";
 import { recordMonitoringError, summarizeMonitoringErrors } from "./monitoring-log.js";
 import { canRunInChat, isCommandChat, isPrivateWhatsAppChat } from "./message-routing.js";
+import { dutyMessage, handleDutyConfirmation } from "./loading-duty.js";
 
 const dutySelections = new Map();
 
@@ -446,14 +447,9 @@ function getNextReminder(config) {
 }
 
 async function deliverDutyJob(sock, job) {
-  const text = job.kind === "followup"
-    ? "⚠️ PIKET BELUM DIKONFIRMASI\n\n"+job.name.toUpperCase()+"\n\nBalas HADIR untuk konfirmasi piket."
-    : "📦 PIKET LOADING HARI INI\n\n"+job.name.toUpperCase()+"\n\n"+
-      (job.kind === "replacement" ? job.old_name+" tidak hadir.\n" : "")+
-      "Balas HADIR untuk konfirmasi piket.";
   let success=false;
   try {
-    await sock.sendMessage(allowedGroupId,{text},{messageId:job.message_id});
+    await sock.sendMessage(allowedGroupId,dutyMessage(job),{messageId:job.message_id});
     success=true;
   } catch { logError("Pengingat piket gagal dikirim."); }
   try { await callApi("finishDuty",{date:job.date,slot:job.slot,success,message_id:job.message_id}); }
@@ -480,8 +476,7 @@ async function handleCommand({ sock, message, text, user, senderPhone }) {
   }
 
   if (lower === "hadir") {
-    const r = await callApi("confirmDuty", {actor_phone: senderPhone, message_id: requestId});
-    if (r.confirmed) await reply("✅ OK Terima kasih!");
+    await handleDutyConfirmation({ message, senderPhone, callApi, reply });
     return;
   }
   if (["jadwal piket", "ubah giliran piket", "stop pengingat"].includes(lower) || /^(pilih piket|konfirmasi piket)\b/i.test(text)) {
@@ -1158,7 +1153,9 @@ async function startBot() {
       } catch (error) {
         messageFailures++;
         const replyText = formatCommandError(error);
-        logError("Perintah gagal diproses:", replyText);
+        const diagnostic = apiDiagnostic(error);
+        if (diagnostic) logError("Google Sheets gagal:", diagnostic);
+        else logError("Perintah gagal diproses:", replyText);
         try {
           await sock.sendMessage(message.key.remoteJid, { text: replyText });
         } catch {
