@@ -6,18 +6,25 @@ import makeWASocket, { DEFAULT_CONNECTION_CONFIG, DisconnectReason, fetchLatestW
 import { Boom } from "@hapi/boom";
 import pino from "pino";
 import qrcode from "qrcode-terminal";
-import { apiDiagnostic, callApi, validateApiConfiguration } from "./api.js";
+import { apiDiagnostic, callApi, setApiFailureObserver, setApiHealthObserver, validateApiConfiguration } from "./api.js";
+import { createApiHealthTracker } from "./api-health.js";
+import { sendDepositConfirmation } from "./deposit-confirmation.js";
 import { findActiveUser } from "./users.js";
 import { formatRupiah, isKnownCommand, parseAmount, parseDateInput, splitTrailingAmount, todayJakarta } from "./commands.js";
 import { helpFor } from "./help.js";
 import { formatCommandError } from "./errors.js";
 import { reminderDefaults, reminderPreviewTimes, validateReminderConfig } from "./reminder-config.js";
 import { buildHealthCheck } from "./health.js";
-import { recordMonitoringError, summarizeMonitoringErrors } from "./monitoring-log.js";
+import { readMonitoringErrors, recordMonitoringError, summarizeMonitoringErrors } from "./monitoring-log.js";
 import { canRunInChat, isCommandChat, isPrivateWhatsAppChat } from "./message-routing.js";
 import { dutyMessage, handleDutyConfirmation } from "./loading-duty.js";
 
 const dutySelections = new Map();
+const apiHealth = createApiHealthTracker(({ action, type, code, lastSuccessAt }) => {
+  void recordMonitoringError({ category: "GOOGLE_SHEETS", source: "api:" + action,
+    type, severity: type === "ERROR" ? "ERROR" : "INFO",
+    message: (code || "API recovered") + (lastSuccessAt ? " lastSuccessAt=" + lastSuccessAt : "") });
+});
 
 const allowedGroupId = process.env.BOT_GROUP_ID;
 const require = createRequire(import.meta.url);
@@ -33,6 +40,7 @@ let schedulerRunning = false;
 let messagesProcessed = 0;
 let messagesIgnored = 0;
 let messageFailures = 0;
+let handlerFailureActive = false;
 let sheetsChecksSucceeded = 0;
 let sheetsChecksFailed = 0;
 let lastActivityAt = null;
@@ -302,29 +310,9 @@ async function pollTransactionStatus(transaction) {
 }
 
 async function sendClaimedTransactionConfirmation(sock, saved) {
-  try {
-    await sock.sendMessage(allowedGroupId, {
-      text: "✅ Setoran " + saved.sales_name + " tersimpan: " + formatRupiah(saved.amount)
-    }, { messageId: saved.outbound_message_id });
-  } catch (error) {
-    try {
-      await callApi("finishTransactionConfirmation", {
-        message_id: saved.message_id, outbound_message_id: saved.outbound_message_id, success: false
-      });
-    } catch {}
-    logError("Konfirmasi setoran gagal dikirim:", error.message);
-    return false;
-  }
-  try {
-    await callApi("finishTransactionConfirmation", {
-      message_id: saved.message_id, outbound_message_id: saved.outbound_message_id,
-      success: true, whatsapp_message_id: saved.outbound_message_id
-    });
-  } catch (error) {
-    logError("Status konfirmasi setoran belum tercatat:", error.message);
-  }
-  console.info("Rekonsiliasi setoran:", JSON.stringify({ outcome: "CONFIRMED", message_id: saved.message_id }));
-  return true;
+  return sendDepositConfirmation({ saved, callApi, formatAmount: formatRupiah,
+    send: (content, options) => sock.sendMessage(allowedGroupId, content, options),
+    log: message => logError(message) });
 }
 
 async function confirmSavedTransaction(sock, transaction) {
@@ -550,7 +538,7 @@ async function handleCommand({ sock, message, text, user, senderPhone }) {
     const report = buildHealthCheck({
       socketStatus: whatsappConnected ? "CONNECTED" : reconnecting ? "RECONNECTING" : "DISCONNECTED",
       sheetsStatus, apiConnected, version, schedulerStatus: schedulerRunning ? "RUNNING" : "STOPPED",
-      handlerStatus: errorStats.MESSAGE_HANDLER_LAST_HOUR ? "ATTENTION" : "NORMAL",
+      handlerStatus: handlerFailureActive ? "ATTENTION" : "NORMAL", apiHealth: apiHealth.snapshot(),
       autoRecapStatus: schedulerRunning ? "ACTIVE" : "INACTIVE",
       checks, operations: result?.operations, reminderConfig: result?.operations?.reminder || activeReminderConfig,
       messageIgnored: messagesIgnored, messageFailures,
@@ -1150,6 +1138,7 @@ async function startBot() {
         } else {
           await handleCommand({ sock, message, text, user, senderPhone });
           messagesProcessed++;
+            handlerFailureActive = false;
         }
         if (messageId) {
           processedMessages.add(messageId);
@@ -1157,6 +1146,7 @@ async function startBot() {
         }
       } catch (error) {
         messageFailures++;
+          handlerFailureActive = true;
         const replyText = formatCommandError(error);
         const diagnostic = apiDiagnostic(error);
         if (diagnostic) logError("Google Sheets gagal:", diagnostic);
@@ -1179,7 +1169,19 @@ void recordMonitoringError({
   source: "Monitoring", message: "Error monitoring started"
 });
 
-startBot().catch((error) => {
+async function initializeBot() {
+  try { apiHealth.restore(await readMonitoringErrors()); } catch {}
+  setApiHealthObserver(event => apiHealth.observe(event));
+  setApiFailureObserver(({ diagnostic }) => {
+    // Operational metadata only, without request bodies, URLs or credentials.
+    void recordMonitoringError({ category: "GOOGLE_SHEETS", source: "API diagnostics",
+      severity: "WARN", type: "DIAGNOSTIC", message: diagnostic });
+    console.warn("[api] " + diagnostic);
+  });
+  await startBot();
+}
+
+initializeBot().catch((error) => {
   logError("Bot gagal dijalankan:", error.message);
   process.exitCode = 1;
 });

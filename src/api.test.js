@@ -2,7 +2,27 @@ import test from "node:test";
 import assert from "node:assert/strict";
 process.env.GOOGLE_APPS_SCRIPT_URL = "https://script.google.com/macros/s/test/exec";
 process.env.GOOGLE_APPS_SCRIPT_SECRET = "test-secret";
-const { apiDiagnostic, callApi, validateApiConfiguration } = await import("./api.js");
+const { apiDiagnostic, callApi, isReadAction, setApiFailureObserver, setApiHealthObserver, validateApiConfiguration } = await import("./api.js");
+
+test("network diagnostics expose only safe codes and action metadata", async () => {
+  const originalFetch = globalThis.fetch;
+  const events = [];
+  setApiFailureObserver(event => events.push(event));
+  try {
+    globalThis.fetch = async () => { throw Object.assign(new Error("private URL"), {
+      cause: { code: "ECONNRESET" }
+    }); };
+    await assert.rejects(callApi("saveDeposit", { privateValue: "sensitive" }), error => {
+      assert.match(apiDiagnostic(error), /^API_NETWORK action=saveDeposit ms=\d+ network=ECONNRESET$/);
+      assert.doesNotMatch(apiDiagnostic(error), /private|sensitive|test-secret/);
+      return true;
+    });
+    assert.equal(events.length, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+    setApiFailureObserver(null);
+  }
+});
 
 test("Apps Script API configuration requires a secret and secure Google endpoint", () => {
   assert.doesNotThrow(() => validateApiConfiguration({
@@ -50,4 +70,42 @@ test("API distinguishes server errors, invalid responses and response-body timeo
   }
   assert.equal(apiDiagnostic(new Error("private")), "");
   assert.match(apiDiagnostic({ code: "API_NETWORK", action: "private value" }), /action=unknown/);
+});
+
+test("only safe reads retry transient failures; financial and claim actions run once", async () => {
+  const originalFetch = globalThis.fetch;
+  const events = [];
+  setApiHealthObserver(event => events.push(event));
+  try {
+    let calls = 0;
+    globalThis.fetch = async () => {
+      if (++calls === 1) throw Object.assign(new Error("timeout"), { name: "TimeoutError" });
+      return { ok: true, status: 200, json: async () => ({ success: true }) };
+    };
+    await callApi("getPeriodSummary");
+    assert.equal(calls, 2);
+    assert.deepEqual(events, [{ action: "getPeriodSummary", ok: true }]);
+    for (const action of ["saveDeposit", "registerTransaction", "editDeposit", "getTransactionStatus",
+      "claimDailyReport", "claimNextTransactionConfirmation", "finishDailyReport", "tickDuty", "setDailyTarget"]) {
+      assert.equal(isReadAction(action), false, action);
+      calls = 0;
+      await assert.rejects(callApi(action), error => error.code === "API_TIMEOUT");
+      assert.equal(calls, 1, action);
+    }
+    assert.equal(events.length, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+    setApiHealthObserver(null);
+  }
+});
+
+test("permanent business rejection is never retried", async () => {
+  const originalFetch = globalThis.fetch;
+  let calls = 0;
+  try {
+    globalThis.fetch = async () => { calls++; return { ok: true, status: 200,
+      json: async () => ({ success: false, error: "Akses tidak diizinkan" }) }; };
+    await assert.rejects(callApi("getTeamSummary"), error => error.code === "API_REJECTED");
+    assert.equal(calls, 1);
+  } finally { globalThis.fetch = originalFetch; }
 });

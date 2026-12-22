@@ -6,7 +6,7 @@
   "scripts": {
     "start": "node --env-file=.env src/index.js",
     "dev": "node --watch --env-file=.env src/index.js",
-    "test": "node --test src/commands.test.js src/errors.test.js src/api.test.js src/reminder-config.test.js src/health.test.js src/message-routing.test.js src/gas.test.js src/loading-duty.test.js"
+    "test": "node --test src/commands.test.js src/errors.test.js src/api.test.js src/api-health.test.js src/reminder-config.test.js src/health.test.js src/message-routing.test.js src/gas.test.js src/loading-duty.test.js src/deposit-confirmation.test.js"
   },
   "dependencies": {
     "@hapi/boom": "^10.0.1",

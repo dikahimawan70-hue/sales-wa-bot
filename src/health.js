@@ -16,6 +16,10 @@ export function buildHealthCheck(input) {
   const errors = input.errorStats || {};
   const check = name => checks.find(item => item.name === name)?.status;
   const actions = [];
+  const apiHealth = input.apiHealth || [];
+  const activeFailures = apiHealth.filter(item => item.failure);
+  const recovered = apiHealth.filter(item => !item.failure && item.recoveredAt)
+    .sort((a, b) => Date.parse(b.recoveredAt) - Date.parse(a.recoveredAt)).slice(0, 3);
   const add = (location, problem, solution) => actions.push({ location, problem, solution });
   const connected = input.socketStatus === "CONNECTED";
   const api = input.apiConnected ?? (input.sheetsStatus === "CONNECTED");
@@ -35,8 +39,9 @@ export function buildHealthCheck(input) {
   const memoryHigh = Number.isFinite(input.memoryLimitBytes) && input.memoryLimitBytes > 0 &&
     input.rssBytes / input.memoryLimitBytes >= 0.85;
   if (memoryHigh) add("RAM", "Mendekati batas PM2", "Periksa penggunaan memori proses.");
-  if (errors.lastHour > 0 && !actions.length)
-    add("Log monitoring", "Ada error dalam 1 jam terakhir", "Periksa log VPS untuk memastikan penyebab dan pemulihan.");
+  for (const item of activeFailures.slice(0, 5))
+    add("Apps Script / " + item.action, item.failure + " · " + lastTime(item.failedAt),
+      "Periksa koneksi dan log VPS. Terakhir berhasil " + lastTime(item.lastSuccessAt) + ".");
   const status = critical ? "CRITICAL" : actions.length || !sheets || !Number.isInteger(errors.total) ? "WARNING" : "HEALTHY";
   const label = { CRITICAL: "🔴 KRITIS", WARNING: "🟠 PERINGATAN", HEALTHY: "🟢 SEHAT" }[status];
   const state = value => value === "OK" ? "✅ Normal" : value ? "❌ Gagal" : "⚪ Belum diperiksa";
@@ -59,6 +64,9 @@ export function buildHealthCheck(input) {
     "", "⚠️ ERROR", line("1 jam", errors.lastHour ?? "Belum diketahui"),
     line("24 jam", errors.last24Hours ?? "Belum diketahui"),
     ...(errors.lastErrorAt ? [line("Terakhir", lastTime(errors.lastErrorAt))] : []),
+    line("API aktif", activeFailures.length),
+    ...(recovered.length ? ["", "✅ API PULIH", ...recovered.map(item => item.action + " · " + lastTime(item.recoveredAt) +
+      " · terakhir berhasil " + lastTime(item.lastSuccessAt))] : []),
     "", "🛠️ TINDAKAN",
     ...(actions.length ? actions.map((a, i) => (i + 1) + ". Lokasi: " + a.location + "\n   Masalah: " + a.problem + "\n   Solusi: " + a.solution)
       : ["✅ Tidak ada tindakan diperlukan."])
