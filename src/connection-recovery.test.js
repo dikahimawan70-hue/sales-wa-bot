@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { reconnectDelay, requiresPairing } from './whatsapp-reconnect.js';
 import { createReadRefreshCooldown } from './read-refresh.js';
 import { createScheduledPollDelay } from './scheduled-poll-delay.js';
-import { dailyReportMessageId, deliverDailyReport } from './daily-report-delivery.js';
+import { deliverDailyReport } from './daily-report-delivery.js';
 
 test('WhatsApp reconnect backs off and stays bounded; logout requires pairing', () => {
   assert.equal(reconnectDelay(0, () => 0), 3000);
@@ -59,18 +59,16 @@ test('scheduled poll state restores the latest transition after restart', () => 
   assert.equal(delay.allowed('tickDuty'), true);
 });
 
-test('daily report keeps the claim on uncertain delivery and uses a stable message ID', async () => {
+test('daily report keeps the claim on uncertain delivery or status update', async () => {
   const report = { signature: 'same', text: 'Rekap' };
   const date = '2026-12-21';
   let finishes = 0;
-  let id;
   await assert.rejects(deliverDailyReport({ date, report,
-    send: async (_, options) => { id = options.messageId; throw new Error('unknown'); },
+    send: async () => { throw new Error('unknown'); },
     finish: async () => { finishes++; } }));
   assert.equal(finishes, 0);
-  assert.equal(id, dailyReportMessageId(date, 'same'));
-  assert.notEqual(id, dailyReportMessageId(date, 'changed'));
   await assert.rejects(deliverDailyReport({ date, report,
-    send: async (_, options) => assert.equal(options.messageId, id),
-    finish: async body => { assert.equal(body.success, true); throw new Error('timeout'); } }));
+    send: async () => ({ key: { id: 'sent' } }),
+    finish: async body => { assert.equal(body.success, true); assert.equal(body.whatsapp_message_id, 'sent');
+      throw new Error('timeout'); } }));
 });
