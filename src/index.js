@@ -9,6 +9,10 @@ import qrcode from "qrcode-terminal";
 import { apiDiagnostic, callApi, setApiFailureObserver, setApiHealthObserver, validateApiConfiguration } from "./api.js";
 import { createApiHealthTracker } from "./api-health.js";
 import { sendDepositConfirmation } from "./deposit-confirmation.js";
+import { reconnectDelay, requiresPairing } from "./whatsapp-reconnect.js";
+import { createReadRefreshCooldown } from "./read-refresh.js";
+import { createScheduledPollDelay } from "./scheduled-poll-delay.js";
+import { deliverDailyReport } from "./daily-report-delivery.js";
 import { findActiveUser } from "./users.js";
 import { formatRupiah, isKnownCommand, parseAmount, parseDateInput, splitTrailingAmount, todayJakarta } from "./commands.js";
 import { helpFor } from "./help.js";
@@ -20,6 +24,12 @@ import { canRunInChat, isCommandChat, isPrivateWhatsAppChat } from "./message-ro
 import { dutyMessage, handleDutyConfirmation } from "./loading-duty.js";
 
 const dutySelections = new Map();
+const readRefreshCooldown = createReadRefreshCooldown();
+const scheduledPollDelay = createScheduledPollDelay({ transition: ({ name, type, code, lastSuccessAt }) => {
+  void recordMonitoringError({ category: "GOOGLE_SHEETS", source: "poll:" + name, type,
+    severity: type === "ERROR" ? "ERROR" : "INFO", message: (code || "API recovered") +
+      (lastSuccessAt ? " lastSuccessAt=" + new Date(lastSuccessAt).toISOString() : "") });
+} });
 const apiHealth = createApiHealthTracker(({ action, type, code, lastSuccessAt }) => {
   void recordMonitoringError({ category: "GOOGLE_SHEETS", source: "api:" + action,
     type, severity: type === "ERROR" ? "ERROR" : "INFO",
@@ -78,6 +88,21 @@ let reconnectAttempts = 0;
 let reconnectTimer;
 let activeSocket;
 let connectionStarting = false;
+
+function scheduleWhatsAppReconnect() {
+  if (reconnectTimer) return;
+  const delay = reconnectDelay(reconnectAttempts++);
+  reconnecting = true;
+  reconnectTotal++;
+  console.warn("Mencoba menyambungkan ulang dalam " + Math.ceil(delay / 1000) + " detik.");
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = undefined;
+    startBot().catch(() => {
+      logError("Penyambungan ulang WhatsApp gagal; akan dicoba kembali.");
+      scheduleWhatsAppReconnect();
+    });
+  }, delay);
+}
 let reportRetryAfter = 0;
 let reportFailureCount = 0;
 let scheduledRunInProgress = false;
@@ -153,7 +178,15 @@ async function refreshReminderConfig(force = false) {
   if (!force && reminderConfigLastRefreshAt && Date.now() - reminderConfigLastRefreshAt < 5 * 60_000) {
     return activeReminderConfig;
   }
-  const result = await callApi("getReminderConfig", { defaults: defaultReminderConfig });
+  if (!force && !readRefreshCooldown.allowed("reminder")) return activeReminderConfig;
+  let result;
+  try {
+    result = await callApi("getReminderConfig", { defaults: defaultReminderConfig });
+    readRefreshCooldown.succeeded("reminder");
+  } catch (error) {
+    readRefreshCooldown.failed("reminder");
+    throw error;
+  }
   activeReminderConfig = {
     ...validateReminderConfig(result.reminder),
     source: result.reminder.source || "SPREADSHEET"
@@ -181,7 +214,15 @@ function reminderPreviewText(config) {
 
 async function refreshWeeklyRankingConfig() {
   if (weeklyRankingConfigLastRefreshAt && Date.now() - weeklyRankingConfigLastRefreshAt < 5 * 60_000) return weeklyRankingConfig;
-  const result = await callApi("getWeeklyRankingConfig");
+  if (!readRefreshCooldown.allowed("ranking")) return null;
+  let result;
+  try {
+    result = await callApi("getWeeklyRankingConfig");
+    readRefreshCooldown.succeeded("ranking");
+  } catch (error) {
+    readRefreshCooldown.failed("ranking");
+    throw error;
+  }
   weeklyRankingConfig = result.config;
   weeklyRankingConfigLastRefreshAt = Date.now();
   return weeklyRankingConfig;
@@ -538,7 +579,11 @@ async function handleCommand({ sock, message, text, user, senderPhone }) {
     const report = buildHealthCheck({
       socketStatus: whatsappConnected ? "CONNECTED" : reconnecting ? "RECONNECTING" : "DISCONNECTED",
       sheetsStatus, apiConnected, version, schedulerStatus: schedulerRunning ? "RUNNING" : "STOPPED",
-      handlerStatus: handlerFailureActive ? "ATTENTION" : "NORMAL", apiHealth: apiHealth.snapshot(),
+      handlerStatus: handlerFailureActive ? "ATTENTION" : "NORMAL",
+      apiHealth: [...apiHealth.snapshot(), ...scheduledPollDelay.snapshot().filter(s => s.failure || s.recoveredAt)
+        .map(s => ({ ...s, failedAt: s.failedAt ? new Date(s.failedAt).toISOString() : undefined,
+          recoveredAt: s.recoveredAt ? new Date(s.recoveredAt).toISOString() : undefined,
+          lastSuccessAt: s.lastSuccessAt ? new Date(s.lastSuccessAt).toISOString() : undefined }))],
       autoRecapStatus: schedulerRunning ? "ACTIVE" : "INACTIVE",
       checks, operations: result?.operations, reminderConfig: result?.operations?.reminder || activeReminderConfig,
       messageIgnored: messagesIgnored, messageFailures,
@@ -834,25 +879,13 @@ async function handleCommand({ sock, message, text, user, senderPhone }) {
 }
 
 async function sendClaimedDailyReport(sock, date, report) {
-  try {
-    const text = (report.update ? "🔄 Pembaruan rekap\n" : "") + report.text;
-    const sent = await sock.sendMessage(allowedGroupId, { text });
-    await callApi("finishDailyReport", {
-      date, signature: report.signature, success: true,
-      whatsapp_message_id: sent?.key?.id || ""
-    });
-    void recordMonitoringError({
-      category: "AUTO_RECAP", severity: "INFO", type: "SUCCESS",
-      source: "Daily report", message: "Automatic recap sent"
-    });
-  } catch (error) {
-    try {
-      await callApi("finishDailyReport", { date, signature: report.signature, success: false });
-    } catch (finishError) {
-      logError("Status pengiriman rekap gagal dicatat:", finishError.message);
-    }
-    throw error;
-  }
+  await deliverDailyReport({ date, report,
+    send: (content, options) => sock.sendMessage(allowedGroupId, content, options),
+    finish: body => callApi("finishDailyReport", body) });
+  void recordMonitoringError({
+    category: "AUTO_RECAP", severity: "INFO", type: "SUCCESS",
+    source: "Daily report", message: "Automatic recap sent"
+  });
 }
 
 async function sendDailyReportUpdate(sock, date) {
@@ -883,16 +916,18 @@ async function runScheduledTasks(sock) {
 
   const clock = time.hour + ":" + time.minute;
   try {
-    await refreshWeeklyRankingConfig();
-    const weekday = new Date(date + "T00:00:00Z").getUTCDay();
-    const daysSinceRanking = (weekday - weeklyRankingConfig.weekday + 7) % 7;
-    const scheduledDate = new Date(date + "T00:00:00Z");
-    scheduledDate.setUTCDate(scheduledDate.getUTCDate() - daysSinceRanking);
-    const rankingDate = scheduledDate.toISOString().slice(0, 10);
-    if (weeklyRankingConfig.enabled && (daysSinceRanking > 0 || clock >= weeklyRankingConfig.time) &&
-        weeklyRankingCheckedDate !== rankingDate) {
-      const complete = await sendWeeklyRanking(sock, rankingDate);
-      if (complete) weeklyRankingCheckedDate = rankingDate;
+    const rankingConfig = await refreshWeeklyRankingConfig();
+    if (rankingConfig) {
+      const weekday = new Date(date + "T00:00:00Z").getUTCDay();
+      const daysSinceRanking = (weekday - rankingConfig.weekday + 7) % 7;
+      const scheduledDate = new Date(date + "T00:00:00Z");
+      scheduledDate.setUTCDate(scheduledDate.getUTCDate() - daysSinceRanking);
+      const rankingDate = scheduledDate.toISOString().slice(0, 10);
+      if (rankingConfig.enabled && (daysSinceRanking > 0 || clock >= rankingConfig.time) &&
+          weeklyRankingCheckedDate !== rankingDate) {
+        const complete = await sendWeeklyRanking(sock, rankingDate);
+        if (complete) weeklyRankingCheckedDate = rankingDate;
+      }
     }
   } catch (error) {
     logError("Ranking mingguan gagal diproses:", error.message);
@@ -905,13 +940,17 @@ async function runScheduledTasks(sock) {
   } catch (error) {
     logError("Ranking akhir periode gagal diproses:", error.message);
   }
-  try {
+  if (scheduledPollDelay.allowed("tickDuty")) try {
     const id = generateMessageID();
     const result = await callApi("tickDuty", {outbound_message_id:id});
+    scheduledPollDelay.success("tickDuty");
     for (const job of result.jobs || []) {
       await deliverDutyJob(sock,{...job,message_id:job.message_id || id});
     }
-  } catch { logError("Pemeriksaan piket gagal."); }
+  } catch (error) {
+    scheduledPollDelay.failure("tickDuty", error);
+    logError("Pemeriksaan piket gagal:", apiDiagnostic(error) || "Periksa log pemrosesan piket.");
+  }
   const [dueSlot] = activeReminderConfig.enabled ? dueReminderSlots(date, clock, activeReminderConfig) : [];
   if (dueSlot) {
     let reminderSales = [];
@@ -944,32 +983,38 @@ async function runScheduledTasks(sock) {
     }
   }
 
-  try {
+  if (scheduledPollDelay.allowed("claimNextPendingTransaction")) try {
     await recoverPendingTransaction(sock);
+    scheduledPollDelay.success("claimNextPendingTransaction");
   } catch (error) {
-    logError("Pemeriksaan transaksi tertunda gagal:", error.message);
+    scheduledPollDelay.failure("claimNextPendingTransaction", error);
+    logError("Pemeriksaan transaksi tertunda gagal:", apiDiagnostic(error) || "Periksa log transaksi.");
   }
 
-  try {
+  if (scheduledPollDelay.allowed("claimNextTransactionConfirmation")) try {
     const pendingConfirmation = await callApi("claimNextTransactionConfirmation", {
       outbound_message_id: generateMessageID()
     });
+    scheduledPollDelay.success("claimNextTransactionConfirmation");
     if (pendingConfirmation.transaction) {
       await sendClaimedTransactionConfirmation(sock, pendingConfirmation.transaction);
     }
   } catch (error) {
-    logError("Pemulihan konfirmasi setoran gagal:", error.message);
+    scheduledPollDelay.failure("claimNextTransactionConfirmation", error);
+    logError("Pemulihan konfirmasi setoran gagal:", apiDiagnostic(error) || "Periksa log konfirmasi.");
   }
 
-  try {
+  if (Date.now() >= reportRetryAfter && scheduledPollDelay.allowed("dailyReports")) try {
     await sendDailyReportUpdate(sock, date);
     const previousReport = await callApi("claimDirtyDailyReport");
     if (previousReport.report) {
       await sendClaimedDailyReport(sock, previousReport.report.date, previousReport.report);
     }
+    scheduledPollDelay.success("dailyReports");
     reportFailureCount = 0;
     reportRetryAfter = 0;
   } catch (error) {
+    scheduledPollDelay.failure("dailyReports", error);
     reportFailureCount += 1;
     const delay = Math.min(60_000 * 2 ** (reportFailureCount - 1), 15 * 60_000);
     reportRetryAfter = Date.now() + delay;
@@ -1016,6 +1061,7 @@ async function startBot() {
   activeSocket = sock;
   let scheduler;
   let schedulerStart;
+  let stableConnectionTimer;
   let schedulerStarted = false;
   sock.ev.on("creds.update", saveCreds);
   sock.ev.on("connection.update", ({ connection, lastDisconnect, qr }) => {
@@ -1037,7 +1083,8 @@ async function startBot() {
           source: "Baileys connection.update", message: "WhatsApp connection restored"
         });
       }
-      reconnectAttempts = 0;
+      clearTimeout(stableConnectionTimer);
+      stableConnectionTimer = setTimeout(() => { reconnectAttempts = 0; }, 60_000);
       clearTimeout(reconnectTimer);
       console.log("WhatsApp bot terhubung.");
       if (!schedulerStarted) {
@@ -1060,6 +1107,7 @@ async function startBot() {
       schedulerRunning = false;
       clearInterval(scheduler);
       clearTimeout(schedulerStart);
+      clearTimeout(stableConnectionTimer);
       const disconnectError = lastDisconnect?.error;
       const boom = new Boom(disconnectError);
       console.warn("Koneksi WhatsApp terputus:", {
@@ -1074,15 +1122,8 @@ async function startBot() {
         category: "WHATSAPP", source: "Baileys connection.update",
         message: lastDisconnectReason + "; " + (disconnectError?.message || "Connection closed")
       });
-      if (statusCode !== DisconnectReason.loggedOut && !reconnectTimer) {
-        const delay = Math.min(3000 * 2 ** reconnectAttempts, 300_000);
-        reconnectAttempts += 1;
-        reconnectTotal++;
-        console.warn("Mencoba menyambungkan ulang dalam " + Math.ceil(delay / 1000) + " detik.");
-        reconnectTimer = setTimeout(() => {
-          reconnectTimer = undefined;
-          startBot().catch((error) => logError("Reconnect gagal:", error.message));
-        }, delay);
+      if (!requiresPairing(statusCode, DisconnectReason.loggedOut)) {
+        scheduleWhatsAppReconnect();
       } else {
         reconnecting = false;
         logError("Sesi WhatsApp logout; pairing ulang diperlukan.");
@@ -1170,7 +1211,11 @@ void recordMonitoringError({
 });
 
 async function initializeBot() {
-  try { apiHealth.restore(await readMonitoringErrors()); } catch {}
+  try {
+    const entries = await readMonitoringErrors();
+    apiHealth.restore(entries);
+    scheduledPollDelay.restore(entries);
+  } catch {}
   setApiHealthObserver(event => apiHealth.observe(event));
   setApiFailureObserver(({ diagnostic }) => {
     // Operational metadata only, without request bodies, URLs or credentials.
