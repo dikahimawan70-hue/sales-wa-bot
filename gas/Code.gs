@@ -33,7 +33,7 @@ function doPost(e) {
     const result = dispatch(body);
     return json(Object.assign({ success: true }, result || {}));
   } catch (error) {
-    return json({ success: false, error: safeError(error) });
+    return json({ success: false, error: safeError(error), ...(error.code === "LOCK_BUSY" ? { code: "LOCK_BUSY" } : {}) });
   }
 }
 
@@ -357,6 +357,14 @@ function claimTransactionConfirmation(body) {
 }
 
 function claimNextPendingTransaction() {
+  const sheet = getSheetIfExists("Transaction_Log");
+  if (!sheet || sheet.getLastRow() < 2) return { transaction: null };
+  const due = readSheet(sheet).rows.some(function (row) {
+    const checkedAt = new Date(value(row, ["reconcile_updated_at"])).getTime();
+    return String(value(row, ["status"])).toUpperCase() === "PENDING" &&
+      (!Number.isFinite(checkedAt) || checkedAt <= Date.now() - 60 * 1000);
+  });
+  if (!due) return { transaction: null };
   return withLock(function () {
     const rows = readSheet(ensureTable("Transaction_Log")).rows.filter(function (row) {
       return String(value(row, ["status"])).toUpperCase() === "PENDING";
@@ -1156,6 +1164,24 @@ function addDays(date, days) {
 function claimDailyReport(body) {
   const date = validDate(body.date);
   if (!isWorkday(date)) return { report: null };
+  const log = getSheetIfExists("Daily_Report_Log");
+  if (!log && date !== todayJakarta()) return { report: null };
+  if (log && log.getLastRow() > 1) {
+    const row = readSheet(log).rows.find(function (item) { return rowDate(value(item, ["tanggal", "date"])) === date; });
+    if (row) {
+      const status = String(value(row, ["status"])).toUpperCase();
+      const dirty = String(value(row, ["dirty"])).toUpperCase() === "TRUE";
+      const claimedAt = new Date(value(row, ["updated_at"])).getTime();
+      if ((status === "TERKIRIM" && !dirty) ||
+          (status === "CLAIMED" && Number.isFinite(claimedAt) && claimedAt > Date.now() - 5 * 60 * 1000)) return { report: null };
+    }
+  }
+  const candidates = getActiveSales();
+  if (!candidates.length) return { report: null };
+  const depositsToday = deposits().filter(function (row) { return row.date === date && row.active; });
+  if (!candidates.every(function (person) { return depositsToday.some(function (row) { return row.sales_id === person.sales_id; }); })) {
+    return { report: null };
+  }
   return withLock(function () {
     const sales = getActiveSales();
     if (!sales.length) return { report: null };
@@ -1502,7 +1528,11 @@ function formatRupiah(value) {
 
 function withLock(callback) {
   const lock = LockService.getScriptLock();
-  if (!lock.tryLock(10000)) throw new Error("Layanan sedang sibuk. Coba kembali.");
+  if (!lock.tryLock(10000)) {
+    const error = new Error("Layanan sedang sibuk. Coba kembali.");
+    error.code = "LOCK_BUSY";
+    throw error;
+  }
   try { return callback(); } finally { lock.releaseLock(); }
 }
 

@@ -7,7 +7,7 @@ const readActions = new Set([
   "getTeamSummary", "getTargetInfo", "getPeriod", "getSystemCheck", "getReminderConfig",
   "getReminderConfigHistory", "getWeeklyRankingConfig"
 ]);
-const transientCodes = new Set(["API_TIMEOUT", "API_NETWORK", "API_SERVER"]);
+const transientCodes = new Set(["API_TIMEOUT", "API_NETWORK", "API_SERVER", "API_BUSY"]);
 const networkCodes = new Set(["ENOTFOUND", "EAI_AGAIN", "ECONNRESET", "ECONNREFUSED", "ETIMEDOUT",
   "EHOSTUNREACH", "ENETUNREACH", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_SOCKET", "CERT_HAS_EXPIRED",
   "UNABLE_TO_VERIFY_LEAF_SIGNATURE"]);
@@ -94,7 +94,8 @@ async function requestApi(action, extra) {
     throw failure("Layanan data mengirim respons yang tidak valid.", "API_INVALID_RESPONSE", response.status);
   }
   if (result.success !== true) {
-    throw failure(result.error || "Permintaan data gagal.", "API_REJECTED", response.status);
+    const busy = result.code === "LOCK_BUSY" || result.error === "Layanan sedang sibuk. Coba kembali.";
+    throw failure(result.error || "Permintaan data gagal.", busy ? "API_BUSY" : "API_REJECTED", response.status);
   }
   return result;
 }
@@ -124,7 +125,7 @@ export async function callApi(action, extra = {}) {
 
 // Include operational metadata only. Responses and request payloads may contain private data.
 export function apiDiagnostic(error) {
-  if (!["API_TIMEOUT", "API_NETWORK", "API_INVALID_RESPONSE", "API_SERVER", "API_REJECTED"].includes(error?.code)) return "";
+  if (!["API_TIMEOUT", "API_NETWORK", "API_INVALID_RESPONSE", "API_SERVER", "API_BUSY", "API_REJECTED"].includes(error?.code)) return "";
   const action = typeof error.action === "string" && /^[a-zA-Z][a-zA-Z0-9]{0,63}$/.test(error.action) ? error.action : "unknown";
   const status = Number.isInteger(error.status) && error.status >= 100 && error.status <= 599 ? " HTTP=" + error.status : "";
   const elapsed = Number.isFinite(error.elapsedMs) && error.elapsedMs >= 0 ? " ms=" + Math.round(error.elapsedMs) : "";

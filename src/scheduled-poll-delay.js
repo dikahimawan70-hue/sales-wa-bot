@@ -1,7 +1,7 @@
 // Controls eligibility of existing scheduled polls only. Does not issue or retry API calls.
 export function createScheduledPollDelay({ now = Date.now, transition = () => {} } = {}) {
   const states = new Map();
-  const temporary = new Set(['API_TIMEOUT', 'API_NETWORK', 'API_SERVER', 'API_INVALID_RESPONSE']);
+  const temporary = new Set(['API_TIMEOUT', 'API_NETWORK', 'API_SERVER', 'API_INVALID_RESPONSE', 'API_BUSY']);
   function allowed(name) { return (states.get(name)?.nextAt || 0) <= now(); }
   function success(name) {
     const old = states.get(name);

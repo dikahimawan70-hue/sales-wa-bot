@@ -72,3 +72,15 @@ test('daily report keeps the claim on uncertain delivery or status update', asyn
     finish: async body => { assert.equal(body.success, true); assert.equal(body.whatsapp_message_id, 'sent');
       throw new Error('timeout'); } }));
 });
+
+test("scheduled polls back off on lock contention and recover", () => {
+  let time = 0;
+  const events = [];
+  const delay = createScheduledPollDelay({ now: () => time, transition: event => events.push(event) });
+  delay.failure("dailyReports", { code: "API_BUSY" });
+  assert.equal(delay.allowed("dailyReports"), false);
+  time = 60000;
+  assert.equal(delay.allowed("dailyReports"), true);
+  delay.success("dailyReports");
+  assert.deepEqual(events.map(event => event.type), ["ERROR", "RECOVERY"]);
+});

@@ -109,3 +109,22 @@ test("permanent business rejection is never retried", async () => {
     assert.equal(calls, 1);
   } finally { globalThis.fetch = originalFetch; }
 });
+
+test("lock contention is temporary but does not retry claims or writes", async () => {
+  const originalFetch = globalThis.fetch;
+  let calls = 0;
+  try {
+    globalThis.fetch = async () => {
+      calls++;
+      return { ok: true, status: 200, json: async () => ({
+        success: false, code: "LOCK_BUSY", error: "Layanan sedang sibuk. Coba kembali."
+      }) };
+    };
+    await assert.rejects(callApi("claimDailyReport"), error => {
+      assert.equal(error.code, "API_BUSY");
+      assert.match(apiDiagnostic(error), /^API_BUSY action=claimDailyReport HTTP=200 ms=\d+$/);
+      return true;
+    });
+    assert.equal(calls, 1);
+  } finally { globalThis.fetch = originalFetch; }
+});

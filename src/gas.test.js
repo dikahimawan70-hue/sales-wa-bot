@@ -1007,3 +1007,25 @@ test("period-end ranking catches up once and includes inactive sales with period
   api.post("finishRanking", { report_key: result.report_key, success: true });
   assert.equal(api.post("claimNextPeriodRanking").report, null);
 });
+
+test("idle report and transaction polls do not acquire the script lock", () => {
+  const api = makeApi();
+  let locks = 0;
+  api.context.LockService.getScriptLock = () => {
+    locks++;
+    return { tryLock: () => false, releaseLock: () => {} };
+  };
+  api.tables.set("Daily_Report_Log", makeSheet("Daily_Report_Log", [
+    ["tanggal", "status", "whatsapp_message_id", "updated_at", "dirty", "claim_signature", "sent_signature"],
+    [api.today, "TERKIRIM", "test-message", new Date(), false, "signature", "signature"]
+  ]));
+  assert.equal(api.post("claimDailyReport", { date: api.today }).report, null);
+  assert.equal(api.post("claimNextPendingTransaction").transaction, null);
+  assert.equal(locks, 0);
+  const busy = api.post("registerTransaction", {
+    actor_phone: "TEST_PHONE_1", target_phone: "TEST_PHONE_1",
+    date: api.today, amount: 500000, message_id: "test-lock"
+  });
+  assert.equal(busy.code, "LOCK_BUSY");
+  assert.equal(locks, 1);
+});
