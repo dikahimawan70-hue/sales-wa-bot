@@ -94,6 +94,8 @@ async function requestApi(action, extra) {
     throw failure("Layanan data mengirim respons yang tidak valid.", "API_INVALID_RESPONSE", response.status);
   }
   if (result.success !== true) {
+    const permissionDenied = /tidak memiliki izin untuk mengakses dokumen|do not have permission to access (?:the |the requested )?document|permission denied/i.test(String(result.error || ""));
+    if (permissionDenied) throw failure("Akses dokumen Google ditolak. Periksa izin akun Apps Script.", "API_PERMISSION", response.status);
     const busy = result.code === "LOCK_BUSY" || result.error === "Layanan sedang sibuk. Coba kembali.";
     throw failure(result.error || "Permintaan data gagal.", busy ? "API_BUSY" : "API_REJECTED", response.status);
   }
@@ -114,7 +116,7 @@ export async function callApi(action, extra = {}) {
         await new Promise(resolve => setTimeout(resolve, 750));
         continue;
       }
-      if (isReadAction(action) && (transientCodes.has(error.code) || error.code === "API_INVALID_RESPONSE"))
+      if (isReadAction(action) && (transientCodes.has(error.code) || error.code === "API_INVALID_RESPONSE" || error.code === "API_PERMISSION"))
         healthObserver({ action, ok: false, code: error.code });
       const diagnostic = apiDiagnostic(error);
       if (diagnostic && error.code !== "API_REJECTED") failureObserver({ action, diagnostic });
@@ -125,7 +127,7 @@ export async function callApi(action, extra = {}) {
 
 // Include operational metadata only. Responses and request payloads may contain private data.
 export function apiDiagnostic(error) {
-  if (!["API_TIMEOUT", "API_NETWORK", "API_INVALID_RESPONSE", "API_SERVER", "API_BUSY", "API_REJECTED"].includes(error?.code)) return "";
+  if (!["API_TIMEOUT", "API_NETWORK", "API_INVALID_RESPONSE", "API_SERVER", "API_BUSY", "API_PERMISSION", "API_REJECTED"].includes(error?.code)) return "";
   const action = typeof error.action === "string" && /^[a-zA-Z][a-zA-Z0-9]{0,63}$/.test(error.action) ? error.action : "unknown";
   const status = Number.isInteger(error.status) && error.status >= 100 && error.status <= 599 ? " HTTP=" + error.status : "";
   const elapsed = Number.isFinite(error.elapsedMs) && error.elapsedMs >= 0 ? " ms=" + Math.round(error.elapsedMs) : "";

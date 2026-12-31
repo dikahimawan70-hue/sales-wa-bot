@@ -84,3 +84,21 @@ test("scheduled polls back off on lock contention and recover", () => {
   delay.success("dailyReports");
   assert.deepEqual(events.map(event => event.type), ["ERROR", "RECOVERY"]);
 });
+
+test("document permission failures use a bounded cooldown and recover", () => {
+  let time = 0;
+  const events = [];
+  const delay = createScheduledPollDelay({ now: () => time, transition: event => events.push(event) });
+  delay.failure("reminders", { code: "API_PERMISSION" });
+  assert.equal(delay.allowed("reminders"), false);
+  assert.equal(delay.allowed("tickDuty"), true);
+  assert.equal(delay.snapshot()[0].nextAt, 900000);
+  for (let i = 0; i < 5; i++) {
+    time = delay.snapshot()[0].nextAt;
+    delay.failure("reminders", { code: "API_PERMISSION" });
+  }
+  assert.equal(delay.snapshot()[0].nextAt - time, 3600000);
+  delay.success("reminders");
+  assert.equal(delay.allowed("reminders"), true);
+  assert.deepEqual(events.map(event => event.type), ["ERROR", "RECOVERY"]);
+});

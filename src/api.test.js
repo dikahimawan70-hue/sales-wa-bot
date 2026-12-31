@@ -110,6 +110,21 @@ test("permanent business rejection is never retried", async () => {
   } finally { globalThis.fetch = originalFetch; }
 });
 
+test("Google document permission failures are identifiable without retrying or exposing details", async () => {
+  const originalFetch = globalThis.fetch;
+  let calls = 0;
+  try {
+    globalThis.fetch = async () => { calls++; return { ok: true, status: 200,
+      json: async () => ({ success: false, error: "Anda tidak memiliki izin untuk mengakses dokumen yang diminta." }) }; };
+    await assert.rejects(callApi("getReminderCandidates"), error => {
+      assert.equal(error.code, "API_PERMISSION");
+      assert.match(apiDiagnostic(error), /^API_PERMISSION action=getReminderCandidates HTTP=200 ms=\d+$/);
+      return true;
+    });
+    assert.equal(calls, 1);
+  } finally { globalThis.fetch = originalFetch; }
+});
+
 test("lock contention is temporary but does not retry claims or writes", async () => {
   const originalFetch = globalThis.fetch;
   let calls = 0;

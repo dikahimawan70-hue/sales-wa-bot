@@ -952,15 +952,21 @@ async function runScheduledTasks(sock) {
     logError("Pemeriksaan piket gagal:", apiDiagnostic(error) || "Periksa log pemrosesan piket.");
   }
   const [dueSlot] = activeReminderConfig.enabled ? dueReminderSlots(date, clock, activeReminderConfig) : [];
-  if (dueSlot) {
+  if (dueSlot && scheduledPollDelay.allowed("reminders")) {
     let reminderSales = [];
+    let candidatesReceived = false;
     try {
       const result = await callApi("getReminderCandidates", { date, time: dueSlot.clock });
+      candidatesReceived = true;
+      scheduledPollDelay.success("reminders");
       reminderSales = result.sales || [];
       if (reminderSales.length) {
         const mentions = reminderSales.map((sales) => sales.nomor_wa + "@s.whatsapp.net");
         const messageText = "⏰ Pengingat setoran:\n" +
           reminderSales.map((sales) => "• @" + sales.nomor_wa + " (" + sales.nama + ")").join("\n");
+        // Delivery may succeed even if the send or subsequent status update times out.
+        // Do not release this claim for another send on an uncertain outcome.
+        completedSlots.add(dueSlot.slot);
         const sent = await sock.sendMessage(allowedGroupId, { text: messageText, mentions });
         await callApi("recordReminder", {
           date, time: dueSlot.clock, sales_ids: reminderSales.map((sales) => sales.sales_id),
@@ -973,13 +979,8 @@ async function runScheduledTasks(sock) {
       }
       if (!result.pending) completedSlots.add(dueSlot.slot);
     } catch (error) {
-      try {
-        await callApi("recordReminder", {
-          date, time: dueSlot.clock, success: false,
-          sales_ids: reminderSales.map((sales) => sales.sales_id)
-        });
-      } catch {}
-      logError("Pengingat gagal diproses:", error.message);
+      if (!candidatesReceived) scheduledPollDelay.failure("reminders", error);
+      logError("Pengingat gagal diproses:", apiDiagnostic(error) || "Periksa status pengiriman reminder.");
     }
   }
 
